@@ -9,7 +9,7 @@ Wardrobe Freedom is released under the [MIT License](LICENSE). Anyone can use, c
 ## Install and use
 
 1. Extract `WardrobeFreedom.asi` from the distribution ZIP into the runner's VISE plugin folder. Better Larp uses `%LOCALAPPDATA%\larp-more-better\bin\plugins`.
-2. If you have the older `NoForcedClothes.asi`, remove it before installing Wardrobe Freedom. Use Leonida Extras by itself if you already use its integrated wardrobe features.
+2. If updating, replace the existing `WardrobeFreedom.asi`. Use Leonida Extras by itself if you already use its integrated wardrobe features.
 3. Restart the runner and open a Safehouse wardrobe. When the wardrobe shows the upper-clothing action, **L3** toggles the upper clothing. **R3** toggles the lower clothing. **A** still selects or wears the highlighted item. On pages that assign **L3** to Rename, the original action takes priority.
 
 The current standalone targets the GTA VI 1.0.2.1 wardrobe interfaces and VISE 0.9.8 or a compatible VISE host with ABI 1.10. Version 2.0.0-rc.5 was tested in the original Better Larp wardrobe. See [verification](VERIFICATION.md) for the tested controls and runner coverage.
