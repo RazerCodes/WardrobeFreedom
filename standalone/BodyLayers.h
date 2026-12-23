@@ -17,9 +17,7 @@ struct LayerEntry {
     uint64_t pair;
 };
 
-// Stock VISE outfit identifiers. NSFWear src/layers.rs documents these
-// defaults for Lucia. Better Larp accepted all three in the prior collection
-// probe. No NSFWear code, assets, or synthetic variants are used here.
+// Stock Lucia body-layer identifiers verified in Better Larp.
 inline constexpr std::array body_layers{
     LayerEntry{upper_detail, BodyRegion::Upper, 0x44E21C90C4A50FF5ull},
     LayerEntry{lower_detail, BodyRegion::Lower, 0x44E21C905BA5864Bull},
