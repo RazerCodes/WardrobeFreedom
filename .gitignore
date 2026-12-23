@@ -1,0 +1,21 @@
+# Local build products and diagnostics.
+/out/
+/build*/
+/test/out/
+*.asi
+*.dll
+*.exe
+*.pdb
+*.lib
+*.obj
+*.log
+*.zip
+
+# Legacy 1.x ViceHook prototype, kept locally.
+/NoForcedClothes.cpp
+/build.cmd
+/ViceHook.def
+/test/harness.cpp
+/test/run.cmd
+/test/stub.cpp
+/test/stub.h

@@ -1,0 +1,894 @@
+#include "WardrobeOutfitAction.h"
+#include "BodyLayers.h"
+
+#include <vise_natives.hpp>
+#include <vise/game_input_pad.hpp>
+#include <wardrobe_catalog_data.hpp>
+
+#include <algorithm>
+#include <array>
+#include <span>
+#include <cstring>
+#include <cstdio>
+#include <Xinput.h>
+#include <initializer_list>
+#include <mutex>
+
+namespace wardrobe {
+namespace {
+
+using namespace vise::natives;
+constexpr uint64_t load_collection = 0x564953454F434C31ull;
+constexpr uint64_t read_collection_item = 0x564953454F434931ull;
+constexpr uint32_t jason = 0x072B3FF4;
+constexpr uint32_t lucia = 0xD058819F;
+constexpr uint32_t lucia_hidden_upper[]{0x49400CA6, 0xCBED6043, 0xE9045A2A};
+constexpr uint32_t left_thumb_click = 0x1000;
+constexpr uint32_t right_thumb_click = 0x2000;
+constexpr uint32_t wardrobe_binding_key = 0x37A25411;
+constexpr uint32_t wardrobe_type = 0x4CA5E11C;
+constexpr uintptr_t binding_registry_rva = 0x09E24948;
+
+// Stock top, jacket and bra tags used by VISE's Scarlett wardrobe implementation.
+constexpr uint32_t upper_tags[]{
+    0x1B3E549C, 0xD0C4E8D3, 0xC4F25EB5,
+    0xB7174333, 0x2530336D, 0x1D36A415, 0x3F50F104, 0xCDC8E407, 0xC18815D6,
+    0x690FFEE0, 0x2CAA4535, 0x332E92D8, 0x70D4BE6A, 0x0818A780, 0x7C3C43E7,
+    0x34596CE1, 0xB094E700, 0x05DCC7A8, 0xA997270C, 0x05028601, 0xF8B760F6,
+    0xB82D0DBA, 0xAD664D61, 0x53D302D9, 0xE06D30CE, 0xECE2D351, 0x9DEBFCC2,
+    0x485EE834, 0x52B16A2E, 0x995B4F19, 0xAC641C9A, 0x69BE105F, 0x58FED40C,
+};
+
+// Scarlett lower-garment tags from the same VISE wardrobe provider.
+constexpr uint32_t lower_tags[]{
+    0x1D4C528A, 0xC9A23663, 0xAED56539,  // Pants
+    0x917311A8, 0x49C12CE0, 0xF5D208E9,  // Shorts
+    0xA0E3AB7F, 0xDAB87ACE, 0xFC364CF7,  // Skirts
+    0x4E347DC1, 0x6EDE472E, 0x121D2B2B,  // Base bottoms
+};
+
+struct OutfitItems {
+    std::array<uint64_t, 128> items{};
+    size_t count{};
+    bool operator==(const OutfitItems&) const = default;
+};
+
+enum class Removal { Upper, Lower, RestoreUpper, RestoreLower, Preserve };
+
+struct Action {
+    uint32_t context{};
+    uint32_t character{};
+    uint32_t preview_outfit{};
+    uint32_t worn_outfit{};
+    uint32_t collection{};
+    vise::NativeHandle ped{};
+    vise::NativeHandle request{};
+    OutfitItems original{};
+    OutfitItems filtered{};
+    ULONGLONG deadline{};
+    Removal removal{Removal::Upper};
+    uint8_t added_layers{};
+};
+
+Action action{};
+struct OutfitGuard {
+    vise::NativeHandle ped{};
+    uint32_t character{};
+    uint32_t outfit{};
+    OutfitItems worn{};
+    OutfitItems upper{};
+    OutfitItems lower{};
+    uint8_t owned_layers{};
+};
+
+OutfitGuard outfit_guard{};
+ULONGLONG verify_restored_at{};
+struct GameNativeCall {
+    uint64_t* args;
+    uint64_t* result;
+    int32_t arg_count;
+    int32_t reserved;
+};
+using StockCommit = void(GameNativeCall*);
+StockCommit* stock_commit{};
+StockCommit* stock_quick_apply{};
+StockCommit* stock_preview_apply{};
+vise_handle_t quick_apply_hook{};
+vise_handle_t preview_apply_hook{};
+std::recursive_mutex action_lock;
+struct Selection {
+    uint32_t context{};
+    uint64_t item{};
+    ULONGLONG deadline{};
+};
+Selection stock_selection{};
+uint32_t preview_context{};
+vise::NativeHandle preview_actor{};
+struct PendingRestore {
+    Selection selection{};
+    ULONGLONG settle_deadline{};
+    ULONGLONG next_sample{};
+    bool layer_only{};
+};
+PendingRestore pending_restore{};
+uint64_t last_player_apply{};
+ULONGLONG next_layer_watch{};
+ULONGLONG next_layer_event_probe{};
+vise_handle_t stock_commit_hook{};
+uintptr_t hook_image{};
+
+uint32_t previous_context{};
+uint32_t pressed_sticks{};
+uint32_t queued_sticks{};
+bool reported_input{};
+bool last_connected{};
+
+uint32_t xinput_thumb_clicks(bool& connected) {
+    using GetState = DWORD (WINAPI*)(DWORD, XINPUT_STATE*);
+    static const auto get_state = []() -> GetState {
+        const auto module = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return module ? reinterpret_cast<GetState>(GetProcAddress(module, "XInputGetState")) : nullptr;
+    }();
+    if (!get_state)
+        return false;
+    for (DWORD slot = 0; slot < XUSER_MAX_COUNT; ++slot) {
+        XINPUT_STATE state{};
+        if (get_state(slot, &state) == ERROR_SUCCESS) {
+            connected = true;
+            uint32_t buttons = 0;
+            if (state.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_THUMB)
+                buttons |= left_thumb_click;
+            if (state.Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_THUMB)
+                buttons |= right_thumb_click;
+            return buttons;
+        }
+    }
+    return false;
+}
+
+bool invoke(vise::Host host, uint64_t native, std::initializer_list<uint64_t> args, vise::NativeCall& out) {
+    for (const auto arg : args)
+        out.push_u64(arg);
+    return host.invoke_native(native, out) == VISE_OK;
+}
+
+uint64_t get(vise::Host host, uint64_t native, std::initializer_list<uint64_t> args = {}) {
+    vise::NativeCall out;
+    return invoke(host, native, args, out) ? out.return_u32() : 0;
+}
+
+vise::NativeHandle get_handle(vise::Host host, uint64_t native, std::initializer_list<uint64_t> args = {}) {
+    vise::NativeCall out;
+    return invoke(host, native, args, out) && out.ctx.return_count >= 2 ? out.return_handle() : vise::NativeHandle{};
+}
+
+uint32_t wardrobe_context(uintptr_t image) {
+    __try {
+        const auto* registry = reinterpret_cast<const uint8_t*>(image + binding_registry_rva);
+        const auto groups = *reinterpret_cast<const uint32_t*>(registry);
+        const auto* storage = *reinterpret_cast<const uint8_t* const*>(registry + 8);
+        if (!storage || !groups || groups > 4096 || (groups & (groups - 1)))
+            return 0;
+        uint32_t hash = wardrobe_binding_key;
+        hash = (hash ^ (hash >> 16)) * 0x85EBCA6B;
+        hash = (hash ^ (hash >> 13)) * 0xC2B2AE35;
+        hash ^= hash >> 16;
+        for (uint32_t probe = 0; probe < groups; ++probe) {
+            const auto* group = storage + (((hash >> 7) + probe) & (groups - 1)) * 0x190;
+            for (auto i = 0u; i < 16; ++i) {
+                if (group[i] != (hash & 0x7F))
+                    continue;
+                const auto* entry = group + 0x10 + i * 0x18;
+                if (*reinterpret_cast<const uint32_t*>(entry) != wardrobe_binding_key)
+                    continue;
+                const auto* binding = *reinterpret_cast<const uint8_t* const*>(entry + 8);
+                if (!binding || *reinterpret_cast<const uint32_t*>(binding + 0x4C8) != wardrobe_type)
+                    return 0;
+                const auto handle = *reinterpret_cast<const uint32_t*>(binding + 0x4C0);
+                return handle & 0x80000000u ? handle : 0;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return 0;
+}
+
+uint32_t new_collection(vise::Host host) {
+    const auto handle = static_cast<uint32_t>(get(host, MISC::_REQUEST_OUTFIT_COLLECTION));
+    return (handle & 0xFFFFu) != 0xFFFFu ? handle : 0;
+}
+
+void release(vise::Host host, uint32_t collection) {
+    if (collection)
+        get(host, MISC::_RELEASE_OUTFIT_COLLECTION, {collection});
+}
+
+bool copy_items(vise::Host host, uint32_t collection, OutfitItems& items) {
+    for (uint32_t slot = 0; slot < items.items.size(); ++slot) {
+        vise::NativeCall call;
+        if (!invoke(host, read_collection_item, {collection, slot}, call) || call.ctx.return_count == 0)
+            return false;
+        if (!call.ctx.returns[0])
+            return true;
+        items.items[items.count++] = call.ctx.returns[0];
+    }
+    return false;
+}
+
+uint32_t story_character(vise::Host host, vise::NativeHandle ped) {
+    if (!ped.valid())
+        return 0;
+    const auto character = get_handle(host, PERSCHAR::_GET_PERSCHAR_INDEX_FROM_PED_INDEX, {ped.lo, ped.hi});
+    if (!character.valid())
+        return 0;
+    const auto hash = static_cast<uint32_t>(
+        get(host, PERSCHAR::_GET_PERSCHAR_INFO_HASH, {character.lo, character.hi}));
+    return hash == jason || hash == lucia ? hash : 0;
+}
+
+uint32_t active_outfit(vise::Host host, uint32_t character, bool worn) {
+    return static_cast<uint32_t>(
+        get(host, PERSCHAR::_GET_ACTIVE_PERSCHAR_OUTFIT_HASH, {character, worn ? 1u : 0u}));
+}
+
+bool commit_worn_outfit(vise::Host host) {
+    // Match the stock wardrobe's A commit: select the destination in the
+    // preview, copy the collection, then promote the same outfit to worn.
+    vise::NativeCall select;
+    if (!invoke(host, PERSCHAR::_SET_ACTIVE_PERSCHAR_OUTFIT_HASH, {action.character, action.worn_outfit, 0}, select))
+        return false;
+    const auto copied = get(host, MISC::_COPY_OUTFIT_COLLECTION_TO_PERSCHAR_OUTFIT,
+                            {action.character, action.collection, action.worn_outfit});
+    vise::NativeCall update;
+    if (!copied) {
+        invoke(host, PERSCHAR::_SET_ACTIVE_PERSCHAR_OUTFIT_HASH, {action.character, action.preview_outfit, 0}, update);
+        return false;
+    }
+    return invoke(host, PERSCHAR::_SET_ACTIVE_PERSCHAR_OUTFIT_HASH, {action.character, action.worn_outfit, 1}, update) &&
+           active_outfit(host, action.character, true) == action.worn_outfit;
+}
+
+bool read_worn_outfit(vise::Host host, vise::NativeHandle ped, OutfitItems& current) {
+    const auto collection = new_collection(host);
+    if (!collection)
+        return false;
+    const auto copied = get(host, MISC::_COPY_PED_OUTFIT_TO_COLLECTION, {ped.lo, ped.hi, collection}) &&
+                        copy_items(host, collection, current);
+    release(host, collection);
+    return copied;
+}
+
+bool same_outfit(vise::Host host) {
+    OutfitItems current{};
+    return read_worn_outfit(host, action.ped, current) && current == action.original;
+}
+
+// Inventory layout and the native unequip entry are the Scarlett wardrobe
+// interfaces used by VISE's MIT-licensed wardrobe provider.
+bool has_pair(const OutfitItems& items, uint64_t pair) {
+    return std::find(items.items.begin(), items.items.begin() + items.count, pair) !=
+           items.items.begin() + items.count;
+}
+
+uint32_t category(uint64_t pair) {
+    const auto* entry = vise_menu::wardrobe_catalog::find_wardrobe_item(static_cast<uint32_t>(pair));
+    return entry ? entry->category_idx : UINT32_MAX;
+}
+
+bool is_upper(Removal removal) {
+    return removal == Removal::Upper || removal == Removal::RestoreUpper;
+}
+
+OutfitItems& saved_region(Removal removal) {
+    return is_upper(removal) ? outfit_guard.upper : outfit_guard.lower;
+}
+
+bool was_removed(uint64_t pair) {
+    return has_pair(outfit_guard.upper, pair) || has_pair(outfit_guard.lower, pair);
+}
+
+bool is_hidden_upper_layer(uint64_t pair) {
+    return std::ranges::find(lucia_hidden_upper, item_id(pair)) != std::end(lucia_hidden_upper);
+}
+
+uint8_t present_layers(const OutfitItems& items) {
+    uint8_t mask{};
+    const auto end = items.items.begin() + items.count;
+    for (const auto& layer : body_layers) {
+        if (std::any_of(items.items.begin(), end, [&layer](auto pair) {
+                return item_id(pair) == item_id(layer.pair);
+            }))
+            mask |= layer.flag;
+    }
+    return mask;
+}
+
+bool region_is_covered(const OutfitItems& items, BodyRegion region) {
+    return std::any_of(items.items.begin(), items.items.begin() + items.count, [region](auto pair) {
+        return !is_hidden_upper_layer(pair) && covers_region(category(pair), region);
+    });
+}
+
+uint8_t needed_layers(const OutfitItems& worn, uint8_t wanted) {
+    return missing_default_layers(wanted, present_layers(worn),
+        region_is_covered(worn, BodyRegion::Upper), region_is_covered(worn, BodyRegion::Lower));
+}
+
+bool insert_layers(vise::Host host, uint32_t collection, uint8_t layers) {
+    for (const auto& layer : body_layers)
+        if ((layers & layer.flag) &&
+            !get(host, MISC::_INSERT_OUTFIT_COLLECTION_ITEM, {collection, layer.pair}))
+            return false;
+    return true;
+}
+
+bool preserve_body_layers() {
+    return outfit_guard.owned_layers && outfit_guard.character == lucia;
+}
+
+bool layer_loss(uint64_t pair) {
+    if ((outfit_guard.owned_layers & upper_detail) && is_hidden_upper_layer(pair))
+        return true;
+    return std::any_of(body_layers.begin(), body_layers.end(), [pair](const auto& layer) {
+        return (outfit_guard.owned_layers & layer.flag) && item_id(pair) == item_id(layer.pair);
+    });
+}
+
+bool is_accessory_or_footwear(uint32_t type) {
+    return type >= 15 && type <= 27;
+}
+
+void retain_removals() {
+    if (outfit_guard.ped != action.ped || outfit_guard.character != action.character ||
+        outfit_guard.outfit != action.worn_outfit)
+        outfit_guard = {action.ped, action.character, action.worn_outfit, {}, {}, {}};
+    outfit_guard.worn = action.filtered;
+    outfit_guard.owned_layers |= action.added_layers;
+    auto& saved = saved_region(action.removal);
+    // A restore belongs to the last explicit toggle of this region.
+    saved = {};
+    for (size_t i = 0; i < action.original.count; ++i) {
+        const auto pair = action.original.items[i];
+        if (!has_pair(action.filtered, pair) && !has_pair(saved, pair) &&
+            saved.count < saved.items.size())
+            saved.items[saved.count++] = pair;
+    }
+}
+
+bool stock_succeeded(const GameNativeCall* call) {
+    return call && call->result && static_cast<uint32_t>(call->result[0]) != 0;
+}
+
+void observe_preview_apply(GameNativeCall* call) {
+    const std::unique_lock lock(action_lock, std::try_to_lock);
+    const auto context = lock && call && call->args && call->arg_count == 7 ? wardrobe_context(hook_image) : 0;
+    const OutfitPreviewScope scope(context ? vise::NativeHandle{call->args[2], call->args[3]} : vise::NativeHandle{});
+    stock_preview_apply(call);
+    if (!context || !stock_succeeded(call))
+        return;
+
+    preview_context = context;
+    preview_actor = {call->args[2], call->args[3]};
+    const auto selected = call->args[1];
+    if (outfit_guard.ped.valid() && selected)
+        stock_selection = {context, selected, GetTickCount64() + 15'000};
+}
+
+void observe_quick_apply(GameNativeCall* call) {
+    const std::unique_lock lock(action_lock, std::try_to_lock);
+    stock_quick_apply(call);
+    if (!lock || !outfit_guard.ped.valid() || action.collection || !call || !call->args ||
+        call->arg_count < 4 || wardrobe_context(hook_image) || !stock_succeeded(call))
+        return;
+    const vise::NativeHandle target{call->args[2], call->args[3]};
+    const auto selected = call->args[1];
+    if (target != outfit_guard.ped)
+        return;
+
+    const auto now = GetTickCount64();
+    if (selected || stock_selection.context || now >= stock_selection.deadline)
+        stock_selection = {0, selected, now + 1'200};
+    if (preserve_body_layers())
+        pending_restore = {{0, selected, now + 1'500}, now + 1'500, now + 125};
+}
+
+void observe_stock_commit(GameNativeCall* call) {
+    const std::unique_lock lock(action_lock, std::try_to_lock);
+    stock_commit(call);
+    if (!lock || !outfit_guard.ped.valid() || action.collection || !call || !call->args ||
+        call->arg_count != 3 || static_cast<uint32_t>(call->args[0]) != outfit_guard.character || !stock_succeeded(call))
+        return;
+
+    const auto context = wardrobe_context(hook_image);
+    const auto now = GetTickCount64();
+    const auto selection = stock_selection;
+    stock_selection = {};
+    if (static_cast<uint32_t>(call->args[2]) != outfit_guard.outfit) {
+        if (preserve_body_layers()) {
+            pending_restore = {{context, 0, now + 90'000}, context ? 0 : now + 1'500, now + 125, true};
+            return;
+        }
+        outfit_guard = {};
+        pending_restore = {};
+        return;
+    }
+    if (context == selection.context && now < selection.deadline) {
+        pending_restore = {{context, selection.item, now + 90'000}, context ? 0 : now + 1'500};
+    } else if (!context && !pending_restore.selection.context) {
+        // Quick-menu removal copies its final outfit directly, without calling FORCE_APPLY.
+        // Match it by actual accessory removal from the same player's worn outfit on the next tick.
+        pending_restore = {{0, 0, now + 1'500}, now + 1'500};
+    }
+}
+
+bool changed_accessories_or_layer(const OutfitItems& current) {
+    const auto item_present = [](const OutfitItems& outfit, uint64_t item) {
+        return std::any_of(outfit.items.begin(), outfit.items.begin() + outfit.count, [item](uint64_t other) {
+            return static_cast<uint32_t>(other) == static_cast<uint32_t>(item);
+        });
+    };
+    bool changed_accessory = false;
+    for (size_t i = 0; i < outfit_guard.worn.count; ++i) {
+        const auto pair = outfit_guard.worn.items[i];
+        if (item_present(current, pair) || layer_loss(pair))
+            continue;
+        if (!is_accessory_or_footwear(category(pair)))
+            return false;
+        changed_accessory = true;
+    }
+    for (size_t i = 0; i < current.count; ++i) {
+        const auto pair = current.items[i];
+        if (item_present(outfit_guard.worn, pair) || was_removed(pair) || layer_loss(pair))
+            continue;
+        if (!is_accessory_or_footwear(category(pair)))
+            return false;
+        changed_accessory = true;
+    }
+    return changed_accessory || (preserve_body_layers() && needed_layers(current, outfit_guard.owned_layers));
+}
+
+bool same_item(uint64_t left, uint64_t right) {
+    return static_cast<uint32_t>(left) == static_cast<uint32_t>(right);
+}
+
+bool matches_stock_selection(const OutfitItems& current, uint64_t selected) {
+    if (!selected)
+        return changed_accessories_or_layer(current);
+    const auto selected_category = category(selected);
+    if (selected_category > 28)
+        return false;
+    const bool footwear = selected_category == 15 || selected_category == 16;
+    bool selected_category_changed = false;
+    const auto changed_only_selection = [&](const OutfitItems& from, const OutfitItems& to) {
+        for (size_t i = 0; i < from.count; ++i) {
+            const auto pair = from.items[i];
+            if (has_pair(to, pair) || layer_loss(pair))
+                continue;
+            if (same_item(pair, selected)) {
+                selected_category_changed = true;
+                continue;
+            }
+            if (was_removed(pair))
+                continue;
+            const auto changed_category = category(pair);
+            if (changed_category != selected_category &&
+                !(footwear && (changed_category == 15 || changed_category == 16)))
+                return false;
+            selected_category_changed = true;
+        }
+        return true;
+    };
+    return changed_only_selection(current, outfit_guard.worn) &&
+           changed_only_selection(outfit_guard.worn, current) &&
+           selected_category_changed;
+}
+
+void begin_restore(vise::Host host, vise::NativeHandle ped) {
+    const auto selected = pending_restore.selection.item;
+    const bool from_wardrobe = pending_restore.selection.context != 0;
+    if (ped != outfit_guard.ped || story_character(host, ped) != outfit_guard.character) {
+        pending_restore = {};
+        return;
+    }
+    const auto worn_outfit = active_outfit(host, outfit_guard.character, true);
+    const bool rebase = worn_outfit != outfit_guard.outfit;
+    if (!worn_outfit || (rebase && !preserve_body_layers())) {
+        pending_restore = {};
+        return;
+    }
+    const bool layer_only = pending_restore.layer_only || rebase;
+    const auto preview = active_outfit(host, outfit_guard.character, false);
+    const auto collection = new_collection(host);
+    if (!collection)
+        return;
+
+    OutfitItems original{};
+    OutfitItems filtered{};
+    if (get(host, MISC::_COPY_PED_OUTFIT_TO_COLLECTION, {ped.lo, ped.hi, collection}) &&
+        copy_items(host, collection, original)) {
+        if (layer_only ? changed_accessories_or_layer(original) : matches_stock_selection(original, selected)) {
+            const auto add_layers = preserve_body_layers() &&
+                (!selected || is_accessory_or_footwear(category(selected)))
+                ? needed_layers(original, outfit_guard.owned_layers) : uint8_t{};
+            pending_restore = {};
+            if (rebase) {
+                outfit_guard.outfit = worn_outfit;
+                outfit_guard.worn = original;
+            }
+            const auto worn_end = original.items.begin() + original.count;
+            if (selected && std::any_of(original.items.begin(), worn_end, [selected](uint64_t pair) {
+                return same_item(pair, selected);
+            })) {
+                // A explicitly restored this item. Other removed garments still apply.
+                for (auto* saved : {&outfit_guard.upper, &outfit_guard.lower}) {
+                    const auto end = saved->items.begin() + saved->count;
+                    saved->count = std::remove_if(saved->items.begin(), end, [selected](uint64_t pair) {
+                        return same_item(pair, selected);
+                    }) - saved->items.begin();
+                }
+            }
+            bool valid = true;
+            for (size_t i = 0; i < original.count; ++i) {
+                const auto pair = original.items[i];
+                if (((!layer_only && was_removed(pair)) ||
+                     ((add_layers & upper_detail) && is_hidden_upper_layer(pair))) &&
+                    !get(host, MISC::_REMOVE_OUTFIT_COLLECTION_ITEM, {collection, pair})) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid && add_layers)
+                valid = insert_layers(host, collection, add_layers);
+            if (valid && copy_items(host, collection, filtered)) {
+                if (filtered == original) {
+                    outfit_guard.worn = original;
+                } else if (!from_wardrobe) {
+                    if (get(host, load_collection, {collection})) {
+                        action = {0, outfit_guard.character, preview, outfit_guard.outfit, collection, ped, {}, original,
+                                  filtered, GetTickCount64() + 2'000, Removal::Preserve, add_layers};
+                        return;
+                    }
+                } else {
+                    action = {0, outfit_guard.character, preview, outfit_guard.outfit, collection, ped, {}, original,
+                              filtered, GetTickCount64(), Removal::Preserve};
+                    const auto applied = get(host, MISC::_FORCE_APPLY_OUTFIT_FROM_COLLECTION_TO_PED,
+                                             {collection, 0, ped.lo, ped.hi, 0});
+                    if (applied && commit_worn_outfit(host)) {
+                        outfit_guard.worn = filtered;
+                        verify_restored_at = GetTickCount64() + 400;
+                        host.log(VISE_LOG_INFO, add_layers
+                            ? "wardrobe action: restored Lucia body layers after a wardrobe change"
+                            : "wardrobe action: applied the original clothing change with removals");
+                    } else {
+                        host.log(VISE_LOG_WARN, "wardrobe action: original force apply or outfit commit refused");
+                    }
+                    action = {};
+                }
+            }
+        }
+        if (layer_only)
+            pending_restore = {};
+    }
+    release(host, collection);
+}
+
+void verify_restore(vise::Host host, vise::NativeHandle ped) {
+    verify_restored_at = 0;
+    if (ped != outfit_guard.ped || story_character(host, ped) != outfit_guard.character ||
+        active_outfit(host, outfit_guard.character, true) != outfit_guard.outfit)
+        return;
+    OutfitItems worn{};
+    if (!read_worn_outfit(host, ped, worn)) {
+        host.log(VISE_LOG_WARN, "wardrobe action: player outfit readback failed");
+        return;
+    }
+    const auto end = worn.items.begin() + worn.count;
+    if (preserve_body_layers()) {
+        const bool present = needed_layers(worn, outfit_guard.owned_layers) == 0;
+        host.log(present ? VISE_LOG_INFO : VISE_LOG_WARN, present
+            ? "wardrobe action: Lucia body layers confirmed on player"
+            : "wardrobe action: Lucia body layer missing from player readback");
+    }
+    const auto returned = std::count_if(worn.items.begin(), end, [](uint64_t pair) {
+        return was_removed(pair);
+    });
+    host.log(returned ? VISE_LOG_WARN : VISE_LOG_INFO, returned
+        ? "wardrobe action: clothing returned after force apply"
+        : "wardrobe action: player outfit readback confirms removal");
+}
+
+void tick_pending_restore(vise::Host host, uint32_t context, vise::NativeHandle ped) {
+    const auto now = GetTickCount64();
+    const auto& selection = pending_restore.selection;
+    if (now >= selection.deadline || (context && context != selection.context)) {
+        pending_restore = {};
+        return;
+    }
+    // A updates the persistent outfit first. Its preview PED is not the player.
+    // Wait until the original wardrobe closes and applies the selection to the player.
+    if (context)
+        return;
+    if (!pending_restore.settle_deadline)
+        pending_restore.settle_deadline = now + 1'500;
+    if (now >= pending_restore.settle_deadline) {
+        host.log(VISE_LOG_INFO, "wardrobe action: no matching player clothing change to preserve");
+        pending_restore = {};
+        return;
+    }
+    if (now >= pending_restore.next_sample) {
+        pending_restore.next_sample = now + 50;
+        begin_restore(host, ped);
+    }
+}
+
+bool action_context_matches(uint32_t context) {
+    return context == action.context;
+}
+
+void finish(vise::Host host, uint32_t context, vise::NativeHandle ped) {
+    if (action_context_matches(context) && ped == action.ped && GetTickCount64() < action.deadline) {
+        if (!action.request.valid() ||
+            !get(host, MISC::_HAS_OUTFIT_REQUEST_LOADED, {action.request.lo, action.request.hi}))
+            return;
+        if (story_character(host, ped) == action.character &&
+            active_outfit(host, action.character, false) == action.preview_outfit &&
+            active_outfit(host, action.character, true) == action.worn_outfit && same_outfit(host) &&
+            get(host, INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED,
+                {ped.lo, ped.hi, action.request.lo, action.request.hi, 0})) {
+            const auto stored = commit_worn_outfit(host);
+            if (stored) {
+                switch (action.removal) {
+                case Removal::Upper:
+                case Removal::Lower:
+                    retain_removals();
+                    if (action.added_layers)
+                        verify_restored_at = GetTickCount64() + 400;
+                    break;
+                case Removal::RestoreUpper:
+                case Removal::RestoreLower:
+                    saved_region(action.removal) = {};
+                    outfit_guard.owned_layers &= static_cast<uint8_t>(~region_layers(
+                        is_upper(action.removal) ? BodyRegion::Upper : BodyRegion::Lower));
+                    outfit_guard.worn = action.filtered;
+                    break;
+                case Removal::Preserve:
+                    outfit_guard.worn = action.filtered;
+                    verify_restored_at = GetTickCount64() + 400;
+                    break;
+                }
+            }
+            const char* message = "wardrobe action: native outfit commit was refused";
+            if (stored) {
+                switch (action.removal) {
+                case Removal::Upper: message = "wardrobe action: L3 committed"; break;
+                case Removal::Lower: message = "wardrobe action: R3 committed"; break;
+                case Removal::RestoreUpper: message = "wardrobe action: L3 restored upper clothing"; break;
+                case Removal::RestoreLower: message = "wardrobe action: R3 restored lower clothing"; break;
+                case Removal::Preserve: message = action.added_layers
+                    ? "wardrobe action: restored Lucia body layers after a quick-menu change"
+                    : "wardrobe action: quick-menu change retained removals"; break;
+                }
+            }
+            host.log(stored ? VISE_LOG_INFO : VISE_LOG_WARN, message);
+        } else {
+            host.log(VISE_LOG_WARN, "wardrobe action: outfit changed or apply refused");
+        }
+    }
+    release(host, action.collection);
+    action = {};
+}
+
+void begin(vise::Host host, uint32_t context, vise::NativeHandle ped, Removal removal) {
+    const auto character = story_character(host, ped);
+    if (!character)
+        return;
+
+    const auto preview = active_outfit(host, character, false);
+    const auto worn = active_outfit(host, character, true);
+    if (!preview || !worn) {
+        host.log(VISE_LOG_INFO, "wardrobe action: no active native outfit");
+        return;
+    }
+    const auto collection = new_collection(host);
+    if (!collection) {
+        host.log(VISE_LOG_INFO, "wardrobe action: could not allocate outfit collection");
+        return;
+    }
+    OutfitItems original{};
+    size_t removed = 0;
+    const auto captured = get(host, MISC::_COPY_PED_OUTFIT_TO_COLLECTION, {ped.lo, ped.hi, collection}) &&
+                          copy_items(host, collection, original);
+    if (captured) {
+        const auto tags = removal == Removal::Upper ? std::span<const uint32_t>{upper_tags}
+                                                    : std::span<const uint32_t>{lower_tags};
+        for (const auto tag : tags)
+            while (removed < original.count &&
+                   get(host, MISC::_REMOVE_OUTFIT_COLLECTION_ITEMS_WITH_TAG, {collection, tag}))
+                ++removed;
+    }
+    const auto region = is_upper(removal) ? BodyRegion::Upper : BodyRegion::Lower;
+    const auto allow_upper_layer = character == lucia && region == BodyRegion::Upper;
+    if (captured && allow_upper_layer) {
+        for (size_t i = 0; i < original.count; ++i) {
+            const auto pair = original.items[i];
+            const auto item = static_cast<uint32_t>(pair);
+            if (is_hidden_upper_layer(item) &&
+                get(host, MISC::_REMOVE_OUTFIT_COLLECTION_ITEM, {collection, pair}))
+                ++removed;
+        }
+    }
+
+    bool changed = removed != 0;
+    uint8_t added_layers{};
+    if (changed && character == lucia) {
+        OutfitItems stripped{};
+        if (!copy_items(host, collection, stripped)) {
+            release(host, collection);
+            return;
+        }
+        added_layers = needed_layers(stripped, region_layers(region));
+        if (!insert_layers(host, collection, added_layers)) {
+            release(host, collection);
+            host.log(VISE_LOG_WARN, "wardrobe action: title refused a Lucia body layer");
+            return;
+        }
+    }
+    if (!changed && captured && outfit_guard.ped == ped && outfit_guard.character == character && outfit_guard.outfit == worn) {
+        const auto& saved = saved_region(removal);
+        if (saved.count) {
+            bool inserted_all = true;
+            for (size_t i = 0; i < saved.count; ++i) {
+                const auto pair = saved.items[i];
+                if (!has_pair(original, pair) && !get(host, MISC::_INSERT_OUTFIT_COLLECTION_ITEM, {collection, pair})) {
+                    inserted_all = false;
+                    break;
+                }
+            }
+            for (const auto& layer : body_layers) {
+                if (inserted_all && layer.region == region && (outfit_guard.owned_layers & layer.flag) &&
+                    has_pair(original, layer.pair))
+                    inserted_all = get(host, MISC::_REMOVE_OUTFIT_COLLECTION_ITEM, {collection, layer.pair}) != 0;
+            }
+            changed = inserted_all;
+            removal = is_upper(removal) ? Removal::RestoreUpper : Removal::RestoreLower;
+        }
+    }
+
+    OutfitItems filtered{};
+    if (changed && copy_items(host, collection, filtered) && filtered != original &&
+        get(host, load_collection, {collection})) {
+        action = {context, character, preview, worn, collection, ped, {}, original, filtered,
+                  GetTickCount64() + 6'000, removal, static_cast<uint8_t>(added_layers & present_layers(filtered))};
+        return;
+    }
+    release(host, collection);
+    host.log(VISE_LOG_INFO, "wardrobe action: no eligible items or load was refused");
+}
+
+} // namespace
+
+uint32_t active_wardrobe_context(uintptr_t image) {
+    return wardrobe_context(image);
+}
+
+vise::NativeHandle wardrobe_preview_actor(uintptr_t image) {
+    const std::unique_lock lock(action_lock, std::try_to_lock);
+    if (!lock)
+        return {};
+    if (preview_context && wardrobe_context(image) == preview_context)
+        return preview_actor;
+    preview_context = 0;
+    preview_actor = {};
+    return {};
+}
+
+bool bind_stock_outfit_action(vise::Host host, uintptr_t image) {
+    constexpr std::array<uint8_t, 16> entry{
+        0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x38, 0x48};
+    constexpr std::array<uint8_t, 16> entry_quick{
+        0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x48, 0x48};
+    constexpr std::array<uint8_t, 16> entry_preview{
+        0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x5a, 0x48};
+    hook_image = image;
+    const auto status = host.register_hook(0x03E83650, &observe_stock_commit,
+                                           &stock_commit, &stock_commit_hook, entry);
+    host.log(status == VISE_OK ? VISE_LOG_INFO : VISE_LOG_WARN, status == VISE_OK
+        ? "wardrobe action: stock outfit commit observer installed"
+        : "wardrobe action: stock outfit commit hook was refused");
+    if (status != VISE_OK)
+        return false;
+    const auto quick = host.register_hook(0x03E84630, &observe_quick_apply, &stock_quick_apply,
+                                          &quick_apply_hook, entry_quick);
+    const auto preview = host.register_hook(0x03E845B0, &observe_preview_apply, &stock_preview_apply,
+                                            &preview_apply_hook, entry_preview);
+    host.log(quick == VISE_OK && preview == VISE_OK ? VISE_LOG_INFO : VISE_LOG_WARN,
+        quick == VISE_OK && preview == VISE_OK ? "wardrobe action: native preview and quick-menu apply attached"
+                                              : "wardrobe action: a required native apply observer was refused");
+    return quick == VISE_OK && preview == VISE_OK;
+}
+
+void stop_outfit_action(vise::Host host) {
+    const std::lock_guard lock(action_lock);
+    for (auto handle : {preview_apply_hook, quick_apply_hook, stock_commit_hook})
+        if (vise_handle_valid(handle))
+            host.unregister_hook(handle);
+    preview_apply_hook = quick_apply_hook = stock_commit_hook = {};
+    action = {};
+    outfit_guard = {};
+    pending_restore = {};
+    stock_selection = {};
+    preview_actor = {};
+    preview_context = previous_context = pressed_sticks = queued_sticks = 0;
+    verify_restored_at = 0;
+}
+
+void tick_outfit_action(vise::Host host, uintptr_t image, uint32_t l3_footer_context) {
+    const std::unique_lock lock(action_lock, std::try_to_lock);
+    if (!lock)
+        return;
+    const auto context = wardrobe_context(image);
+    const auto player_apply = player_outfit_apply_revision();
+    const bool rebuilt = player_apply != last_player_apply;
+    last_player_apply = player_apply;
+    const auto now = GetTickCount64();
+    const bool due_after_rebuild = rebuilt && now >= next_layer_event_probe;
+    if (!context && !action.collection && !verify_restored_at &&
+        !pending_restore.selection.deadline && preserve_body_layers() &&
+        (due_after_rebuild || now >= next_layer_watch)) {
+        next_layer_watch = now + 1'250;
+        next_layer_event_probe = now + 300;
+        pending_restore = {{0, 0, now + 450}, now + 450, now + (due_after_rebuild ? 100 : 0), true};
+    }
+    const auto ped = (context || pending_restore.selection.deadline || action.collection || verify_restored_at)
+        ? get_handle(host, PLAYER::PLAYER_PED_ID) : vise::NativeHandle{};
+    if (ped.valid() && outfit_guard.ped.valid() && ped != outfit_guard.ped) {
+        outfit_guard = {};
+        stock_selection = {};
+        pending_restore = {};
+        verify_restored_at = 0;
+    }
+    vise::core::GameInputPadState state{};
+    const auto game_input_connected = context && vise::core::read_game_input_pad(image, state) && state.connected;
+    bool xinput_connected = false;
+    const auto xinput_down = context ? xinput_thumb_clicks(xinput_connected) : 0u;
+    const auto connected = game_input_connected || xinput_connected;
+    const auto down = (game_input_connected ? state.buttons & (left_thumb_click | right_thumb_click) : 0u) |
+                      xinput_down;
+    if (context != previous_context) {
+        host.log(VISE_LOG_INFO, context ? "wardrobe action: wardrobe binding active"
+                                       : "wardrobe action: wardrobe binding closed");
+        reported_input = false;
+    }
+    if (context && (!reported_input || connected != last_connected)) {
+        host.log(VISE_LOG_INFO, connected ? "wardrobe action: controller available"
+                                        : "wardrobe action: no GameInput or XInput controller");
+        last_connected = connected;
+        reported_input = true;
+    }
+    if (!context || context != previous_context)
+        queued_sticks = 0;
+    else
+        queued_sticks |= down & ~pressed_sticks;
+    // Without an affirmative footer claim, leave L3 with the original menu.
+    if (!context || l3_footer_context != context)
+        queued_sticks &= ~left_thumb_click;
+    pressed_sticks = down;
+    previous_context = context;
+    if (action.collection) {
+        if (action_context_matches(context) && ped == action.ped && !action.request.valid())
+            action.request = get_handle(host, MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION, {action.collection});
+        finish(host, context, ped);
+    } else if (queued_sticks && ped.valid()) {
+        const auto stick = queued_sticks & left_thumb_click ? left_thumb_click : right_thumb_click;
+        queued_sticks &= ~stick;
+        pending_restore = {};
+        begin(host, context, ped, stick == left_thumb_click ? Removal::Upper : Removal::Lower);
+    } else if (pending_restore.selection.deadline) {
+        tick_pending_restore(host, context, ped);
+    } else if (verify_restored_at && !context && GetTickCount64() >= verify_restored_at) {
+        verify_restore(host, ped);
+    }
+}
+
+} // namespace wardrobe
