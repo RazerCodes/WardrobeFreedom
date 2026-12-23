@@ -2,6 +2,10 @@
 
 Wardrobe Freedom adds upper- and lower-clothing toggles to the original GTA VI Story Mode wardrobe. It also suppresses automatic replacement of eligible pieces and preserves Lucia's stock body layers during supported accessory changes.
 
+## License
+
+Wardrobe Freedom is released under the [MIT License](LICENSE). Anyone can use, copy, modify, redistribute, or integrate the wardrobe system and source code into their own mods, including commercial projects. Keep the copyright and license notices with copies or substantial portions of the code. See [Third-party notices](THIRD-PARTY-NOTICES.md) for applicable notices.
+
 ## Install and use
 
 1. Extract `WardrobeFreedom.asi` from the distribution ZIP into the runner's VISE plugin folder. Better Larp uses `%LOCALAPPDATA%\larp-more-better\bin\plugins`.
