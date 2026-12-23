@@ -1,4 +1,5 @@
 #pragma once
+// gtaVImods author verification gtavimods-C29R
 
 #include <array>
 #include <cstdint>
