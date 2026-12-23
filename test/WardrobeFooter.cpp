@@ -9,13 +9,14 @@ uint32_t active_context = first_context;
 std::array<uint8_t, 0x30> object_type{};
 std::array<uint8_t, 0x100> object{};
 std::array<bool, 3> notified{};
+bool registration_owns_field = true;
 
 const uint8_t* owner(const void*, uint8_t* managed) {
-    *managed = 1;
-    return object.data();
+    *managed = registration_owns_field ? 1 : 0;
+    return registration_owns_field ? object.data() : nullptr;
 }
 
-void ignore_registration(uint32_t, const void*, const void*) {}
+void finish_registration(uint32_t, const void*, const void*) { registration_owns_field = false; }
 void record_notification(const void* field) {
     auto* const fields = object.data() + 8;
     notified[0] |= field == fields + 0x70;
@@ -38,22 +39,49 @@ bool check_footer() {
     std::memcpy(object_type.data() + 0x18, &wardrobe_type, sizeof(wardrobe_type));
     std::memcpy(object.data(), &type, sizeof(type));
     resolve_owner = owner;
-    register_original = ignore_registration;
+    register_original = finish_registration;
     notify_original = record_notification;
     label_ready = true;
 
     auto* fields = object.data() + 8;
-    auto* last = fields + last_observed_offset;
+    auto* label_field = fields + l3_offsets[2];
 
-    observe_change(last);
+    observe_change(label_field);
     bool ok = expect(wardrobe_l3_footer_context() == 0 && fields[0x71] == 0,
                      "unregistered footer cannot enable the L3 toggle");
 
-    observe_registration(last_observed_field, nullptr, last);
-    ok &= expect(wardrobe_l3_footer_context() == first_context && fields[0x71] == 1,
-                 "registered footer claims L3 for the current page");
+    fields[0x70] = 1; // An enabled placeholder has no stock action label.
+    observe_registration(0x4CDEF57D, nullptr, label_field);
+    ok &= expect(wardrobe_l3_footer_context() == 0,
+                 "an individual field does not register the original footer");
+
+    registration_owns_field = true;
+    observe_registration(footer_registration_field, nullptr, fields + footer_registration_offset);
+    ok &= expect(!registration_owns_field && wardrobe_l3_footer_context() == first_context &&
+                     fields[0x71] == 1,
+                 "the terminal native registration claims L3 before the field owner expires");
     ok &= expect(notified[0] && notified[1] && notified[2],
-                 "initial registration publishes all three modified footer fields");
+                 "the original notifier receives all three L3 fields");
+    registration_owns_field = true;
+
+    // The title can build the active UI object by copying the registered template.
+    const auto template_object = object;
+    auto registered_template = object;
+    active_context = 0;
+    observe_registration(footer_registration_field, nullptr, fields + footer_registration_offset);
+    object = template_object;
+    object[8 + 0x71] = 0;
+    const uint32_t blank_label = 0;
+    std::memcpy(fields + 0x74, &blank_label, sizeof(blank_label));
+    registered_footer.store(registered_template.data() + 8, std::memory_order_release);
+    registration_owns_field = true;
+    active_context = first_context;
+    notified = {};
+    observe_change(fields + 0x20);
+    ok &= expect(wardrobe_l3_footer_context() == first_context && fields[0x71] == 1,
+                 "the active native UI copy can claim L3 after template registration");
+    ok &= expect(notified[0] && notified[1] && notified[2],
+                 "the original notifier receives all fields on the active UI copy");
 
     const uint32_t native_label = 0x98765321;
     std::memcpy(fields + 0x74, &native_label, sizeof(native_label));
@@ -65,7 +93,7 @@ bool check_footer() {
                  "enabled stock L3 keeps the input during the visibility transition");
 
     active_context = 0;
-    observe_change(last);
+    observe_change(label_field);
     ok &= expect(wardrobe_l3_footer_context() == 0,
                  "closed wardrobe cannot claim L3");
     return ok;

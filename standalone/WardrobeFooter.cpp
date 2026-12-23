@@ -14,9 +14,10 @@ constexpr uint32_t wardrobe_type = 0x4CA5E11C;
 constexpr uintptr_t register_field_rva = 0x0133BC10;
 constexpr uintptr_t field_owner_rva = 0x0133BDA0;
 constexpr uintptr_t notify_field_rva = 0x01517F10;
-constexpr uint32_t last_observed_field = 0xC4AACF62;
-constexpr uint32_t last_observed_offset = 0x0CC;
 constexpr uint32_t l3_label_hash = 0x77689D71;
+constexpr uint32_t footer_registration_field = 0xC4AACF62;
+constexpr uint32_t footer_registration_offset = 0xCC;
+constexpr std::array<uint32_t, 3> l3_offsets{0x70, 0x71, 0x74};
 
 using RegisterField = void(uint32_t, const void*, const void*);
 using FieldOwner = const uint8_t*(const void*, uint8_t*);
@@ -30,33 +31,33 @@ vise::Host host{nullptr};
 vise_gameui_api_v1 game_ui{};
 std::atomic<bool> label_ready{};
 std::atomic<uint32_t> l3_footer_context{};
-std::atomic<uintptr_t> registered_footer{};
+std::atomic<const uint8_t*> registered_footer{};
 bool pending_label{};
 uintptr_t image_base{};
 
-uint8_t* label_fields(const void* field, uint32_t offset) {
+bool label_fields(uint8_t* fields, uint32_t context) {
     __try {
-        auto* const fields = const_cast<uint8_t*>(static_cast<const uint8_t*>(field)) - offset;
         uint32_t current_label{};
-        std::memcpy(&current_label, fields + 0x74, sizeof(current_label));
+        std::memcpy(&current_label, fields + l3_offsets[2], sizeof(current_label));
         const auto owns_label = current_label == l3_label_hash;
-        const auto context = active_wardrobe_context(image_base);
-        if (!context || registered_footer.load(std::memory_order_acquire) != reinterpret_cast<uintptr_t>(fields)) {
-            l3_footer_context.store(0, std::memory_order_release);
-            return nullptr;
-        }
-        const auto stock_l3 = !owns_label && (fields[0x70] != 0 || fields[0x71] != 0);
-        l3_footer_context.store(stock_l3 ? 0 : context, std::memory_order_release);
-        if (stock_l3 || (owns_label && fields[0x70] == 1 && fields[0x71] == 1))
-            return nullptr;
+        // An enabled placeholder with no caption is not a stock action.
+        const auto stock_l3 = current_label != 0 && !owns_label &&
+            (fields[l3_offsets[0]] != 0 || fields[l3_offsets[1]] != 0);
+        const auto before = l3_footer_context.exchange(stock_l3 ? 0 : context, std::memory_order_acq_rel);
+        if (stock_l3)
+            return false;
+        if (before != context)
+            host.log(VISE_LOG_INFO, "Wardrobe Freedom: L3 claimed for current wardrobe");
+        if (owns_label && fields[l3_offsets[0]] == 1 && fields[l3_offsets[1]] == 1)
+            return false;
 
-        std::memcpy(fields + 0x74, &l3_label_hash, sizeof(l3_label_hash));
-        fields[0x70] = 1;
-        fields[0x71] = 1;
-        return fields;
+        std::memcpy(fields + l3_offsets[2], &l3_label_hash, sizeof(l3_label_hash));
+        fields[l3_offsets[0]] = 1;
+        fields[l3_offsets[1]] = 1;
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         l3_footer_context.store(0, std::memory_order_release);
-        return nullptr;
+        return false;
     }
 }
 
@@ -82,34 +83,43 @@ bool field_offset(const void* field, uint32_t& offset) {
     }
 }
 
-void notify_label_fields(const uint8_t* fields) {
-    notify_original(fields + 0x70);
-    notify_original(fields + 0x71);
-    notify_original(fields + 0x74);
+bool update_footer(const uint8_t* fields) {
+    const auto context = active_wardrobe_context(image_base);
+    return context && label_ready.load(std::memory_order_acquire) && label_fields(const_cast<uint8_t*>(fields), context);
+}
+
+void notify_footer(const uint8_t* fields) {
+    for (const auto offset : l3_offsets)
+        notify_original(fields + offset);
 }
 
 void observe_change(const void* field) {
     uint32_t offset{};
-    auto* const changed = label_ready.load(std::memory_order_acquire) && field_offset(field, offset)
-        ? label_fields(field, offset) : nullptr;
+    const auto* fields = registered_footer.load(std::memory_order_acquire) && field_offset(field, offset)
+        ? static_cast<const uint8_t*>(field) - offset : nullptr;
+    // The title can notify an active UI copy after registering the footer template.
+    const auto changed = fields && update_footer(fields);
     notify_original(field);
     if (changed)
-        notify_label_fields(changed);
+        notify_footer(fields);
 }
 
 void observe_registration(uint32_t name, const void* value, const void* field) {
     uint32_t offset{};
-    const auto ours = name == last_observed_field && field_offset(field, offset);
+    // Resolve the managed field while the original registration owns its input.
+    const auto is_footer = name == footer_registration_field && field_offset(field, offset) &&
+        offset == footer_registration_offset;
     register_original(name, value, field);
-    if (ours && offset == last_observed_offset) {
-        l3_footer_context.store(0, std::memory_order_release);
-        registered_footer.store(reinterpret_cast<uintptr_t>(field) - offset, std::memory_order_release);
-        if (label_ready.load(std::memory_order_acquire)) {
-            if (const auto* changed = label_fields(field, offset))
-                notify_label_fields(changed);
-        }
-    }
+    if (!is_footer)
+        return;
+
+    const auto* fields = static_cast<const uint8_t*>(field) - offset;
+    l3_footer_context.store(0, std::memory_order_release);
+    registered_footer.store(fields, std::memory_order_release);
+    if (update_footer(fields))
+        notify_footer(fields);
 }
+
 }
 
 bool start_wardrobe_footer(vise::Host candidate, uintptr_t image) {
@@ -133,6 +143,9 @@ bool start_wardrobe_footer(vise::Host candidate, uintptr_t image) {
 }
 
 void tick_wardrobe_footer() {
+    const auto claimed = l3_footer_context.load(std::memory_order_acquire);
+    if (claimed && claimed != active_wardrobe_context(image_base))
+        l3_footer_context.store(0, std::memory_order_release);
     if (!pending_label)
         return;
     using GetGameUi = int (VISE_CALL*)(void*, uint32_t);
@@ -161,7 +174,7 @@ void stop_wardrobe_footer() {
     pending_label = false;
     if (label_ready.exchange(false, std::memory_order_acq_rel) && game_ui.text_clear)
         game_ui.text_clear(game_ui.ctx, l3_label_hash);
-    registered_footer.store(0, std::memory_order_release);
+    registered_footer.store(nullptr, std::memory_order_release);
     l3_footer_context.store(0, std::memory_order_release);
     if (vise_handle_valid(notify_hook))
         host.unregister_hook(notify_hook);
