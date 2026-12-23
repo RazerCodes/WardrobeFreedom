@@ -9,7 +9,6 @@ void stop_outfit_completion(vise::Host host);
 bool start_wardrobe_footer(vise::Host host, uintptr_t image);
 void tick_wardrobe_footer();
 void stop_wardrobe_footer();
-uint32_t wardrobe_l3_footer_context();
 }
 
 namespace {
@@ -43,7 +42,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* api, vise_plugin_info_v1* info) {
     const auto status = host.check();
     if (status != VISE_OK)
         return status;
-    const auto result = vise::fill_info(info, "Wardrobe Freedom", "2.0.0-rc.5", "Wardrobe Freedom");
+    const auto result = vise::fill_info(info, "Wardrobe Freedom", "2.0.0-rc.6", "Wardrobe Freedom");
     if (result != VISE_OK)
         return result;
 

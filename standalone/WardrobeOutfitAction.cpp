@@ -10,6 +10,7 @@
 #include <span>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <Xinput.h>
 #include <initializer_list>
 #include <mutex>
@@ -120,10 +121,67 @@ uintptr_t hook_image{};
 uint32_t previous_context{};
 uint32_t pressed_sticks{};
 uint32_t queued_sticks{};
+uint32_t queued_keys{};
+uint32_t previous_keys{};
+uint32_t previous_pad_buttons{};
+bool previous_pad_motion{};
+bool previous_keyboard_focus{};
+bool keyboard_prompt{};
+
+constexpr std::array<int, 15> wardrobe_keys{
+    'U', 'O', VK_RETURN, VK_ESCAPE, VK_BACK, VK_SPACE, VK_UP, VK_DOWN, VK_LEFT,
+    VK_RIGHT, 'W', 'A', 'S', 'D', VK_LBUTTON
+};
+
+struct KeyboardState {
+    uint32_t keys{};
+    bool focused{};
+    bool modified{};
+};
+
+KeyboardState read_keyboard() {
+    struct Api {
+        decltype(&GetForegroundWindow) foreground{};
+        decltype(&GetWindowThreadProcessId) process{};
+        decltype(&GetAsyncKeyState) key{};
+    };
+    static const auto api = [] {
+        const auto module = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module)
+            return Api{};
+        return Api{
+            reinterpret_cast<decltype(Api::foreground)>(GetProcAddress(module, "GetForegroundWindow")),
+            reinterpret_cast<decltype(Api::process)>(GetProcAddress(module, "GetWindowThreadProcessId")),
+            reinterpret_cast<decltype(Api::key)>(GetProcAddress(module, "GetAsyncKeyState"))
+        };
+    }();
+    DWORD owner{};
+    if (!api.foreground || !api.process || !api.key || !api.process(api.foreground(), &owner) ||
+        owner != GetCurrentProcessId())
+        return {};
+
+    KeyboardState state{0, true, false};
+    for (size_t i = 0; i < wardrobe_keys.size(); ++i)
+        if (api.key(wardrobe_keys[i]) & 0x8000)
+            state.keys |= 1u << i;
+    state.modified = ((api.key(VK_SHIFT) | api.key(VK_CONTROL) | api.key(VK_MENU)) & 0x8000) != 0;
+    return state;
+}
+
+constexpr uint32_t outfit_key_actions(uint32_t pressed, bool modified) {
+    if (modified)
+        return 0;
+    return ((pressed & 1u) ? left_thumb_click : 0u) |
+           ((pressed & 2u) ? right_thumb_click : 0u);
+}
+
+constexpr bool choose_keyboard_prompt(bool keyboard, bool keyboard_activity, bool pad_activity) {
+    return keyboard_activity || (!pad_activity && keyboard);
+}
 bool reported_input{};
 bool last_connected{};
 
-uint32_t xinput_thumb_clicks(bool& connected) {
+uint32_t xinput_buttons(bool& connected, bool& motion, uint32_t& buttons) {
     using GetState = DWORD (WINAPI*)(DWORD, XINPUT_STATE*);
     static const auto get_state = []() -> GetState {
         const auto module = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -135,12 +193,19 @@ uint32_t xinput_thumb_clicks(bool& connected) {
         XINPUT_STATE state{};
         if (get_state(slot, &state) == ERROR_SUCCESS) {
             connected = true;
-            uint32_t buttons = 0;
+            buttons = state.Gamepad.wButtons;
+            motion = state.Gamepad.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD ||
+                     state.Gamepad.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD ||
+                     std::abs(int(state.Gamepad.sThumbLX)) > XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE ||
+                     std::abs(int(state.Gamepad.sThumbLY)) > XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE ||
+                     std::abs(int(state.Gamepad.sThumbRX)) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE ||
+                     std::abs(int(state.Gamepad.sThumbRY)) > XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE;
+            uint32_t thumb_clicks = 0;
             if (state.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_THUMB)
-                buttons |= left_thumb_click;
+                thumb_clicks |= left_thumb_click;
             if (state.Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_THUMB)
-                buttons |= right_thumb_click;
-            return buttons;
+                thumb_clicks |= right_thumb_click;
+            return thumb_clicks;
         }
     }
     return false;
@@ -819,7 +884,9 @@ void stop_outfit_action(vise::Host host) {
     pending_restore = {};
     stock_selection = {};
     preview_actor = {};
-    preview_context = previous_context = pressed_sticks = queued_sticks = 0;
+    preview_context = previous_context = pressed_sticks = queued_sticks = queued_keys = 0;
+    previous_keys = previous_pad_buttons = 0;
+    previous_pad_motion = previous_keyboard_focus = keyboard_prompt = false;
     verify_restored_at = 0;
 }
 
@@ -851,7 +918,15 @@ void tick_outfit_action(vise::Host host, uintptr_t image, uint32_t l3_footer_con
     vise::core::GameInputPadState state{};
     const auto game_input_connected = context && vise::core::read_game_input_pad(image, state) && state.connected;
     bool xinput_connected = false;
-    const auto xinput_down = context ? xinput_thumb_clicks(xinput_connected) : 0u;
+    bool pad_motion = false;
+    uint32_t pad_buttons{};
+    const auto xinput_down = context ? xinput_buttons(xinput_connected, pad_motion, pad_buttons) : 0u;
+    if (game_input_connected) {
+        pad_buttons |= state.buttons;
+        pad_motion |= std::abs(state.left_x) > 0.3f || std::abs(state.left_y) > 0.3f ||
+                      std::abs(state.right_x) > 0.3f || std::abs(state.right_y) > 0.3f ||
+                      state.left_trigger > 0.2f || state.right_trigger > 0.2f;
+    }
     const auto connected = game_input_connected || xinput_connected;
     const auto down = (game_input_connected ? state.buttons & (left_thumb_click | right_thumb_click) : 0u) |
                       xinput_down;
@@ -871,17 +946,40 @@ void tick_outfit_action(vise::Host host, uintptr_t image, uint32_t l3_footer_con
     else
         queued_sticks |= down & ~pressed_sticks;
     // Without an affirmative footer claim, leave L3 with the original menu.
+    const auto keyboard = context ? read_keyboard() : KeyboardState{};
+    const auto key_edges = keyboard.keys & ~previous_keys;
+    const auto pad_activity = (pad_buttons & ~previous_pad_buttons) || (pad_motion && !previous_pad_motion);
+    if (context && keyboard.focused) {
+        const auto next_prompt = choose_keyboard_prompt(keyboard_prompt, key_edges != 0, pad_activity);
+        if (next_prompt != keyboard_prompt) {
+            keyboard_prompt = next_prompt;
+            set_wardrobe_keyboard_prompt(keyboard_prompt);
+        }
+    }
+
     if (!context || l3_footer_context != context)
         queued_sticks &= ~left_thumb_click;
+    if (!context || l3_footer_context != context || context != previous_context ||
+        !keyboard.focused || !previous_keyboard_focus) {
+        queued_keys = 0;
+    } else {
+        queued_keys |= outfit_key_actions(key_edges, keyboard.modified);
+    }
+    previous_keys = keyboard.keys;
+    previous_keyboard_focus = keyboard.focused;
+    previous_pad_buttons = pad_buttons;
+    previous_pad_motion = pad_motion;
+    const auto queued = queued_sticks | queued_keys;
     pressed_sticks = down;
     previous_context = context;
     if (action.collection) {
         if (action_context_matches(context) && ped == action.ped && !action.request.valid())
             action.request = get_handle(host, MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION, {action.collection});
         finish(host, context, ped);
-    } else if (queued_sticks && ped.valid()) {
-        const auto stick = queued_sticks & left_thumb_click ? left_thumb_click : right_thumb_click;
+    } else if (queued && ped.valid()) {
+        const auto stick = queued & left_thumb_click ? left_thumb_click : right_thumb_click;
         queued_sticks &= ~stick;
+        queued_keys &= ~stick;
         pending_restore = {};
         begin(host, context, ped, stick == left_thumb_click ? Removal::Upper : Removal::Lower);
     } else if (pending_restore.selection.deadline) {

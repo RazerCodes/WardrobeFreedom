@@ -83,6 +83,17 @@ bool check_footer() {
     ok &= expect(notified[0] && notified[1] && notified[2],
                  "the original notifier receives all fields on the active UI copy");
 
+    notified = {};
+    set_wardrobe_keyboard_prompt(true);
+    uint32_t layout_label{};
+    std::memcpy(&layout_label, label_field, sizeof(layout_label));
+    ok &= expect(layout_label == keyboard_label_hash && notified[2],
+                 "keyboard activity refreshes the active original caption");
+    set_wardrobe_keyboard_prompt(false);
+    std::memcpy(&layout_label, label_field, sizeof(layout_label));
+    ok &= expect(layout_label == l3_label_hash,
+                 "controller activity restores the controller caption");
+
     const uint32_t native_label = 0x98765321;
     std::memcpy(fields + 0x74, &native_label, sizeof(native_label));
     fields[0x71] = 0; // The stock action is enabled one update before it is shown.

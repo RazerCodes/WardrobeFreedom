@@ -8,6 +8,7 @@ namespace wardrobe {
 OutfitPreviewScope::OutfitPreviewScope(vise::NativeHandle) {}
 OutfitPreviewScope::~OutfitPreviewScope() {}
 uint64_t player_outfit_apply_revision() noexcept { return 0; }
+void set_wardrobe_keyboard_prompt(bool) {}
 }
 
 namespace {
@@ -132,7 +133,17 @@ int main() {
     api.invoke_native = native;
     vise::Host host(&api);
 
-    bool ok = true;
+    bool ok = expect(outfit_key_actions(1, false) == left_thumb_click &&
+                     outfit_key_actions(2, false) == right_thumb_click &&
+                     outfit_key_actions(3, false) == (left_thumb_click | right_thumb_click),
+                     "U and O select the same actions as L3 and R3");
+    ok &= expect(outfit_key_actions(3, true) == 0 && outfit_key_actions(4, false) == 0,
+                 "chords and navigation keys do not toggle clothing");
+    ok &= expect(choose_keyboard_prompt(false, true, true) &&
+                 !choose_keyboard_prompt(true, false, true) &&
+                 choose_keyboard_prompt(true, false, false),
+                 "physical keyboard activity wins over a translated pad and real pad activity switches back");
+
     toggle(host, Removal::Lower);
     ok &= expect(!includes(state, pants) && includes(state, lower) && includes(state, hair) &&
                  includes(state, shirt) && includes(state, shoes) && state.commits == 1,
