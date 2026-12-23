@@ -1,10 +1,10 @@
-# Wardrobe Freedom 2.0.0-rc.6
+# Wardrobe Freedom 1.1.0
 
 Standalone mod for GTA VI Story Mode on Better Larp. It uses VISE 0.9.8 or a compatible VISE host with ABI 1.10 and the same GTA VI 1.0.2.1 wardrobe interfaces. The standalone ASI includes no other mods, no game assets and no separate launcher.
 
 ## Install
 
-Use WardrobeFreedom.asi from the 2.0.0-rc.6 package. Put it in the game's **VISE plugin** directory. In Better Larp this is `%LOCALAPPDATA%\larp-more-better\bin\plugins`. Restart the game. Look for `Wardrobe Freedom: standalone outfit completion and stock wardrobe controls active` in the VISE log.
+Use WardrobeFreedom.asi from the 1.1.0 package. Put it in the game's **VISE plugin** directory. In Better Larp this is `%LOCALAPPDATA%\larp-more-better\bin\plugins`. Restart the game. Look for `Wardrobe Freedom: standalone outfit completion and stock wardrobe controls active` in the VISE log.
 
 If updating, replace the existing `WardrobeFreedom.asi` in the VISE plugin directory. Use Leonida Extras by itself if you already use its integrated wardrobe features.
 

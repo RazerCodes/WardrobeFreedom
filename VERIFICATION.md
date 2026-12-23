@@ -1,4 +1,10 @@
-# Wardrobe Freedom 2.0.0-rc.6 verification
+# Wardrobe Freedom 1.1.0 verification
+
+- Windows x64 Release ASI SHA-256: 268DF56C1A380E9C81DB7727EDE70CC601BCF3858AFA9DCF7BC40B8A27D0003B
+- Version 1.1.0 changes the RC6 plugin version string only. The gameplay and UI source is identical to the RC6 in-game test.
+- All four CTests passed after rebuilding 1.1.0. The renamed build has not been separately run in-game.
+
+## RC6 verification
 
 - Windows x64 Release ASI SHA-256: F36162B4706B121D3DDF7E5D77A4DA0B63E6BF8ECD6C0EE5DA524F44CE9F59C4
 - Four of four CTests passed. The input fixture checks the U/O action mapping, modifier handling and keyboard/controller hint selection. The footer fixture verifies both captions on the original UI object and protects the stock Rename entry.

@@ -42,7 +42,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* api, vise_plugin_info_v1* info) {
     const auto status = host.check();
     if (status != VISE_OK)
         return status;
-    const auto result = vise::fill_info(info, "Wardrobe Freedom", "2.0.0-rc.6", "Wardrobe Freedom");
+    const auto result = vise::fill_info(info, "Wardrobe Freedom", "1.1.0", "Wardrobe Freedom");
     if (result != VISE_OK)
         return result;
 

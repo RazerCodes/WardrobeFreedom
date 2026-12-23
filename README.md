@@ -14,7 +14,7 @@ Wardrobe Freedom is released under the [MIT License](LICENSE). Anyone can use, c
 
 Press **U** to toggle upper clothing and **O** to toggle lower clothing on the keyboard. The original wardrobe footer changes its hints as you switch between keyboard and controller. Controller buttons **L3** and **R3** still work.
 
-The current standalone targets the GTA VI 1.0.2.1 wardrobe interfaces and VISE 0.9.8 or a compatible VISE host with ABI 1.10. Version 2.0.0-rc.6 was tested in the original Better Larp wardrobe. See [verification](VERIFICATION.md) for the tested controls and runner coverage.
+The current standalone targets the GTA VI 1.0.2.1 wardrobe interfaces and VISE 0.9.8 or a compatible VISE host with ABI 1.10. Version 1.1.0 uses the gameplay code tested in Better Larp as RC6. See [verification](VERIFICATION.md) for the tested controls and runner coverage.
 
 ## Source and release package
 
