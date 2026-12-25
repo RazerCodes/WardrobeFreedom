@@ -1,4 +1,11 @@
-# Wardrobe Freedom 1.1.0 verification
+# Wardrobe Freedom 1.2.0 verification
+
+- Windows x64 Release ASI SHA-256: FA4B57B72CF749D1C3966DDD5C2D41BE24DE385686189FBBFC18C255BB170B7D
+- Four of four CTests passed. New checks cover the restart round trip, loading an older save, worn clothes, separate regions, another outfit slot, an unreadable outfit, switching characters, mixed old and new clothes, damaged files, changes without the wardrobe, and the hook-free mode on an unknown build.
+- In-game test of this exact build on 2026-12-25: Better Larp, a private save copy, VISE and no other mods. The user confirmed that the wardrobe footer shows the game's R3 icon instead of the letters. The log records L3 and R3 each removing and restoring clothing.
+- Still NOT_RUN in-game: Num 7 and Num 9, the file after a real restart and any GTA VI build other than 1.0.2.1.
+
+## 1.1.0 verification
 
 - Windows x64 Release ASI SHA-256: 268DF56C1A380E9C81DB7727EDE70CC601BCF3858AFA9DCF7BC40B8A27D0003B
 - Version 1.1.0 changes the RC6 plugin version string only. The gameplay and UI source is identical to the RC6 in-game test.

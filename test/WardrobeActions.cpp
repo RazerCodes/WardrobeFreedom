@@ -22,6 +22,10 @@ struct Fixture {
     uint32_t next_collection{1};
     unsigned commits{};
     uint64_t reject_pair{};
+    uint32_t character{lucia};
+    uint32_t slot{7};
+    vise::NativeHandle player{8, 1};
+    bool unreadable{};
 };
 
 uint64_t catalog_item(uint32_t wanted) {
@@ -43,8 +47,8 @@ vise_status_t VISE_CALL native(void* data, uint64_t hash, vise_native_ctx_v1* ca
         call->returns[1] = 4;
         call->return_count = 2;
         break;
-    case PERSCHAR::_GET_PERSCHAR_INFO_HASH: result = lucia; break;
-    case PERSCHAR::_GET_ACTIVE_PERSCHAR_OUTFIT_HASH: result = 7; break;
+    case PERSCHAR::_GET_PERSCHAR_INFO_HASH: result = test.character; break;
+    case PERSCHAR::_GET_ACTIVE_PERSCHAR_OUTFIT_HASH: result = test.slot; break;
     case PERSCHAR::_SET_ACTIVE_PERSCHAR_OUTFIT_HASH: break;
     case MISC::_REQUEST_OUTFIT_COLLECTION:
         result = test.next_collection++;
@@ -54,7 +58,10 @@ vise_status_t VISE_CALL native(void* data, uint64_t hash, vise_native_ctx_v1* ca
         test.collections.erase(static_cast<uint32_t>(arg[0]));
         break;
     case MISC::_COPY_PED_OUTFIT_TO_COLLECTION:
-        test.collections.at(static_cast<uint32_t>(arg[2])) = test.worn;
+        if (test.unreadable)
+            result = 0;
+        else
+            test.collections.at(static_cast<uint32_t>(arg[2])) = test.worn;
         break;
     case read_collection_item: {
         const auto& items = test.collections.at(static_cast<uint32_t>(arg[0]));
@@ -85,6 +92,11 @@ vise_status_t VISE_CALL native(void* data, uint64_t hash, vise_native_ctx_v1* ca
         result = std::erase(items, arg[1]) != 0;
         break;
     }
+    case PLAYER::PLAYER_PED_ID:
+        result = test.player.lo;
+        call->returns[1] = test.player.hi;
+        call->return_count = 2;
+        break;
     case load_collection: break;
     case MISC::_HAS_OUTFIT_REQUEST_LOADED: break;
     case INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED:
@@ -201,6 +213,112 @@ int main() {
     changed.items[changed.count++] = pants;
     ok &= expect(needed_layers(changed, outfit_guard.owned_layers) == 0,
                  "explicitly worn trousers suppress lower layers");
+
+    // Remembered clothes: every "restart" drops all runtime state and reads the file again.
+    const auto file = std::filesystem::temp_directory_path() / L"wardrobe-memory-test.removed.txt";
+    std::filesystem::remove(file);
+    removed_clothes.open(file);
+    auto restart = [&] {
+        ok &= expect(removed_clothes.flush(), "removed clothing is written");
+        outfit_guard = {};
+        next_recall = 0;
+        removed_clothes = {};
+        removed_clothes.open(file);
+    };
+    auto recall = [&] { next_recall = 0; tick_recall(host, GetTickCount64()); };
+
+    outfit_guard = {};
+    state = {{shirt, pants, shoes}};
+    toggle(host, Removal::Upper);
+    toggle(host, Removal::Lower);
+    const auto bare = state.worn;
+    restart();
+    toggle(host, Removal::Upper);
+    ok &= expect(includes(state, shirt) && !includes(state, pants), "a toggle after a restart brings the exact top back");
+    toggle(host, Removal::Lower);
+    ok &= expect(includes(state, pants) && !includes(state, lower) && !includes(state, hair),
+                 "the other region comes back as well and leaves no layers behind");
+
+    // Put back on, not saved in the game, loaded again: bare once more.
+    state.worn = bare;
+    restart();
+    recall();
+    ok &= expect(outfit_guard.upper.count == 1 && outfit_guard.lower.count == 1 &&
+                 outfit_guard.owned_layers == (upper_detail | lower_detail | lower_hair),
+                 "loading an older save still knows the clothes and the layers");
+
+    // The same without a restart: guard and ped stay, only the outfit is the older one again.
+    toggle(host, Removal::Upper);
+    ok &= expect(!outfit_guard.upper.count && outfit_guard.lower.count == 1, "one region restored, the other still open");
+    state.worn = bare;
+    toggle(host, Removal::Upper);
+    ok &= expect(includes(state, shirt) && !includes(state, upper) && outfit_guard.lower.count == 1,
+                 "an older save loaded in the same session gets its clothes back too");
+
+    state.worn = {shirt, pants, shoes};
+    restart();
+    recall();
+    ok &= expect(!outfit_guard.ped.valid() && state.worn.size() == 3, "worn clothes are never treated as removed");
+
+    state.worn = {replacement_shirt, shoes};
+    restart();
+    recall();
+    ok &= expect(!outfit_guard.upper.count && outfit_guard.lower.count == 1, "each region is checked on its own");
+
+    state.worn = bare;
+    state.slot = 9;
+    restart();
+    recall();
+    ok &= expect(!outfit_guard.ped.valid(), "another outfit slot does not get these clothes");
+
+    state.slot = 7;
+    state.unreadable = true;
+    recall();
+    ok &= expect(!outfit_guard.ped.valid(), "an unreadable outfit is not accepted");
+    state.unreadable = false;
+    recall();
+    ok &= expect(outfit_guard.upper.count == 1, "and the next pass tries again");
+
+    state.character = jason;
+    state.player = {12, 3};
+    state.worn = {shoes};
+    recall();
+    ok &= expect(!outfit_guard.ped.valid(), "switching to Jason does not hand him Lucia's clothes");
+    state.character = lucia;
+    state.player = {16, 5};
+    state.worn = bare;
+    recall();
+    ok &= expect(outfit_guard.ped == state.player && outfit_guard.upper.count == 1,
+                 "switching back to Lucia finds hers under a new ped");
+
+    // A new top is taken off: only that one may return, never both.
+    outfit_guard = {};
+    state.player = ped;
+    state.worn = {replacement_shirt, shoes};
+    toggle(host, Removal::Upper);
+    restart();
+    toggle(host, Removal::Upper);
+    ok &= expect(includes(state, replacement_shirt) && !includes(state, shirt), "old and new clothes are not mixed");
+
+    {
+        std::ofstream broken(file, std::ios::trunc);
+        broken << "removed-clothes 1\nD058819F 7 0 1 zz\nD058819F 7 5 1 1\nD058819F 7 1 0 " << std::hex << pants << "\n";
+    }
+    removed_clothes.open(file);
+    ok &= expect(!removed_clothes.find(lucia, 7, 0) && removed_clothes.find(lucia, 7, 1), "damaged lines are skipped");
+    {
+        std::ofstream foreign(file, std::ios::trunc | std::ios::binary);
+        foreign << std::string(4096, '\xff');
+    }
+    removed_clothes.open(file);
+    ok &= expect(removed_clothes.empty(), "a foreign file is ignored");
+    std::filesystem::remove(file);
+
+    begin(host, 0, ped, Removal::Upper);
+    ok &= expect(action.collection && action_context_matches(0), "the change also runs without an open wardrobe");
+    action.request = {7, 4};
+    finish(host, 0, ped);
+    ok &= expect(!action.collection && !includes(state, replacement_shirt), "and is applied there");
 
     return ok ? 0 : 1;
 }

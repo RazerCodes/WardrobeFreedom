@@ -1,5 +1,6 @@
 #include "WardrobeOutfitAction.h"
 #include "BodyLayers.h"
+#include "WardrobeMemory.h"
 
 #include <vise_natives.hpp>
 #include <vise/game_input_pad.hpp>
@@ -83,6 +84,9 @@ struct OutfitGuard {
 };
 
 OutfitGuard outfit_guard{};
+RemovedClothes removed_clothes{};
+bool removed_clothes_open{};
+ULONGLONG next_recall{};
 ULONGLONG verify_restored_at{};
 struct GameNativeCall {
     uint64_t* args;
@@ -139,7 +143,13 @@ struct KeyboardState {
     bool modified{};
 };
 
-KeyboardState read_keyboard() {
+// Outside the wardrobe, on foot: Num 7 changes the top, Num 9 the bottom.
+constexpr std::array<int, 2> outside_keys{VK_NUMPAD7, VK_NUMPAD9};
+uint32_t previous_outside{};
+bool previous_outside_focus{};
+
+template <size_t N>
+KeyboardState read_keys(const std::array<int, N>& watched) {
     struct Api {
         decltype(&GetForegroundWindow) foreground{};
         decltype(&GetWindowThreadProcessId) process{};
@@ -161,11 +171,15 @@ KeyboardState read_keyboard() {
         return {};
 
     KeyboardState state{0, true, false};
-    for (size_t i = 0; i < wardrobe_keys.size(); ++i)
-        if (api.key(wardrobe_keys[i]) & 0x8000)
+    for (size_t i = 0; i < watched.size(); ++i)
+        if (api.key(watched[i]) & 0x8000)
             state.keys |= 1u << i;
     state.modified = ((api.key(VK_SHIFT) | api.key(VK_CONTROL) | api.key(VK_MENU)) & 0x8000) != 0;
     return state;
+}
+
+KeyboardState read_keyboard() {
+    return read_keys(wardrobe_keys);
 }
 
 constexpr uint32_t outfit_key_actions(uint32_t pressed, bool modified) {
@@ -419,6 +433,44 @@ void retain_removals() {
             saved.count < saved.items.size())
             saved.items[saved.count++] = pair;
     }
+    const auto upper = is_upper(action.removal);
+    removed_clothes.remember({action.character, action.worn_outfit, upper ? 0u : 1u,
+        static_cast<uint32_t>(outfit_guard.owned_layers &
+            region_layers(upper ? BodyRegion::Upper : BodyRegion::Lower)),
+        {saved.items.begin(), saved.items.begin() + saved.count}});
+}
+
+bool guard_matches(vise::NativeHandle ped, uint32_t character, uint32_t outfit) {
+    return outfit_guard.ped == ped && outfit_guard.character == character && outfit_guard.outfit == outfit;
+}
+
+// Picks up remembered clothes after a restart or a character switch. An entry only counts while
+// its region is still bare and none of its clothes are worn, so this never undresses anyone.
+bool recall_removals(vise::NativeHandle ped, uint32_t character, uint32_t outfit, const OutfitItems& worn) {
+    auto recalled = guard_matches(ped, character, outfit)
+        ? outfit_guard : OutfitGuard{ped, character, outfit, {}, {}, {}, {}};
+    recalled.worn = worn;
+    for (const auto region : {BodyRegion::Upper, BodyRegion::Lower}) {
+        const auto upper = region == BodyRegion::Upper;
+        auto& saved = upper ? recalled.upper : recalled.lower;
+        const auto* entry = removed_clothes.find(character, outfit, upper ? 0u : 1u);
+        if (saved.count || !entry || region_is_covered(worn, region))
+            continue;
+        const auto worn_again = std::any_of(entry->items.begin(), entry->items.end(), [&worn](uint64_t item) {
+            return std::any_of(worn.items.begin(), worn.items.begin() + worn.count, [item](uint64_t other) {
+                return item_id(other) == item_id(item);
+            });
+        });
+        if (worn_again)
+            continue;
+        for (const auto item : entry->items)
+            saved.items[saved.count++] = item;
+        recalled.owned_layers |= static_cast<uint8_t>(entry->layers & region_layers(region) & present_layers(worn));
+    }
+    if (!recalled.upper.count && !recalled.lower.count)
+        return false;
+    outfit_guard = recalled;
+    return true;
 }
 
 bool stock_succeeded(const GameNativeCall* call) {
@@ -799,7 +851,10 @@ void begin(vise::Host host, uint32_t context, vise::NativeHandle ped, Removal re
             return;
         }
     }
-    if (!changed && captured && outfit_guard.ped == ped && outfit_guard.character == character && outfit_guard.outfit == worn) {
+    if (!changed && captured &&
+        // Loading an older save can bare a region again that this session already restored.
+        ((guard_matches(ped, character, worn) && saved_region(removal).count) ||
+         recall_removals(ped, character, worn, original))) {
         const auto& saved = saved_region(removal);
         if (saved.count) {
             bool inserted_all = true;
@@ -829,6 +884,40 @@ void begin(vise::Host host, uint32_t context, vise::NativeHandle ped, Removal re
     }
     release(host, collection);
     host.log(VISE_LOG_INFO, "wardrobe action: no eligible items or load was refused");
+}
+
+// Follows the player to the other character and brings back what was remembered for them.
+void tick_recall(vise::Host host, ULONGLONG now) {
+    if (now < next_recall)
+        return;
+    next_recall = now + 1'500;
+    const auto ped = get_handle(host, PLAYER::PLAYER_PED_ID);
+    if (!ped.valid())
+        return;
+    if (outfit_guard.ped.valid()) {
+        if (outfit_guard.ped == ped)
+            return;
+        outfit_guard = {};
+        stock_selection = {};
+    }
+    if (removed_clothes.empty())
+        return;
+    const auto character = story_character(host, ped);
+    const auto outfit = character ? active_outfit(host, character, true) : 0;
+    if (!outfit || (!removed_clothes.find(character, outfit, 0) && !removed_clothes.find(character, outfit, 1)))
+        return;
+    OutfitItems worn{};
+    // An unreadable or empty outfit is still loading: the next pass tries again.
+    if (read_worn_outfit(host, ped, worn) && worn.count && recall_removals(ped, character, outfit, worn))
+        host.log(VISE_LOG_INFO, "wardrobe action: remembered removed clothing from an earlier session or character");
+}
+
+uint32_t outside_actions(vise::Host host, bool allowed) {
+    const auto keyboard = read_keys(outside_keys);
+    const auto edges = keyboard.focused && previous_outside_focus ? keyboard.keys & ~previous_outside : 0u;
+    previous_outside = keyboard.keys;
+    previous_outside_focus = keyboard.focused;
+    return allowed && edges && !host.is_menu_open() ? outfit_key_actions(edges, keyboard.modified) : 0u;
 }
 
 } // namespace
@@ -888,17 +977,32 @@ void stop_outfit_action(vise::Host host) {
     previous_keys = previous_pad_buttons = 0;
     previous_pad_motion = previous_keyboard_focus = keyboard_prompt = false;
     verify_restored_at = 0;
+    removed_clothes.flush();
+    removed_clothes_open = false;
+    next_recall = 0;
+    previous_outside = 0;
+    previous_outside_focus = false;
 }
 
 void tick_outfit_action(vise::Host host, uintptr_t image, uint32_t l3_footer_context) {
     const std::unique_lock lock(action_lock, std::try_to_lock);
     if (!lock)
         return;
-    const auto context = wardrobe_context(image);
+    const auto context = image ? wardrobe_context(image) : 0;
     const auto player_apply = player_outfit_apply_revision();
     const bool rebuilt = player_apply != last_player_apply;
     last_player_apply = player_apply;
     const auto now = GetTickCount64();
+    if (!removed_clothes_open) {
+        removed_clothes_open = true;
+        removed_clothes.open(removed_clothes_file());
+    }
+    if (!removed_clothes.flush())
+        host.log(VISE_LOG_WARN, "wardrobe action: removed clothing could not be saved for the next start");
+    const auto idle = !context && !action.collection && !pending_restore.selection.deadline && !verify_restored_at;
+    if (idle)
+        tick_recall(host, now);
+    const auto outside = outside_actions(host, !context && !action.collection);
     const bool due_after_rebuild = rebuilt && now >= next_layer_event_probe;
     if (!context && !action.collection && !verify_restored_at &&
         !pending_restore.selection.deadline && preserve_body_layers() &&
@@ -907,7 +1011,7 @@ void tick_outfit_action(vise::Host host, uintptr_t image, uint32_t l3_footer_con
         next_layer_event_probe = now + 300;
         pending_restore = {{0, 0, now + 450}, now + 450, now + (due_after_rebuild ? 100 : 0), true};
     }
-    const auto ped = (context || pending_restore.selection.deadline || action.collection || verify_restored_at)
+    const auto ped = (context || outside || pending_restore.selection.deadline || action.collection || verify_restored_at)
         ? get_handle(host, PLAYER::PLAYER_PED_ID) : vise::NativeHandle{};
     if (ped.valid() && outfit_guard.ped.valid() && ped != outfit_guard.ped) {
         outfit_guard = {};
@@ -969,7 +1073,8 @@ void tick_outfit_action(vise::Host host, uintptr_t image, uint32_t l3_footer_con
     previous_keyboard_focus = keyboard.focused;
     previous_pad_buttons = pad_buttons;
     previous_pad_motion = pad_motion;
-    const auto queued = queued_sticks | queued_keys;
+    const auto on_foot = outside && ped.valid() && !get(host, PED::IS_PED_IN_ANY_VEHICLE, {ped.lo, ped.hi, 0});
+    const auto queued = queued_sticks | queued_keys | (on_foot ? outside : 0u);
     pressed_sticks = down;
     previous_context = context;
     if (action.collection) {

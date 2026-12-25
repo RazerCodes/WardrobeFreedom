@@ -12,9 +12,15 @@ Wardrobe Freedom is released under the [MIT License](LICENSE). Anyone can use, c
 2. If updating, replace the existing `WardrobeFreedom.asi`. Use Leonida Extras by itself if you already use its integrated wardrobe features.
 3. Restart the runner and open a Safehouse wardrobe. When the wardrobe shows the upper-clothing action, **L3** toggles the upper clothing. **R3** toggles the lower clothing. **A** still selects or wears the highlighted item. On pages that assign **L3** to Rename, the original action takes priority.
 
-Press **U** to toggle upper clothing and **O** to toggle lower clothing on the keyboard. The original wardrobe footer changes its hints as you switch between keyboard and controller. Controller buttons **L3** and **R3** still work.
+Press **U** to toggle upper clothing and **O** to toggle lower clothing on the keyboard. The original wardrobe footer changes its hints as you switch between keyboard and controller. With a controller it shows the game's own R3 and L3 icons. Controller buttons **L3** and **R3** still work.
 
-The current standalone targets the GTA VI 1.0.2.1 wardrobe interfaces and VISE 0.9.8 or a compatible VISE host with ABI 1.10. Version 1.1.0 uses the gameplay code tested in Better Larp as RC6. See [verification](VERIFICATION.md) for the tested controls and runner coverage.
+## Clothes are remembered, and the wardrobe is optional
+
+- Removed clothes are saved in `WardrobeFreedom.removed.txt` next to the ASI, separately for each character and outfit. After a restart or a character switch, the same toggle brings back exactly the pieces that were taken off. Nothing is restored if the outfit is a different one or the region is already dressed.
+- On foot, **Num 7** toggles the upper clothing and **Num 9** the lower clothing without opening the wardrobe. The keys do nothing in vehicles, while a VISE menu is open or while Shift, Ctrl or Alt is held.
+- On a GTA VI build other than 1.0.2.1 the mod installs no hooks. Only Num 7 and Num 9 work there, using native functions, and the game may put clothes back on by itself. This mode has not been run in-game.
+
+The current standalone targets the GTA VI 1.0.2.1 wardrobe interfaces and VISE 0.9.8 or a compatible VISE host with ABI 1.10. Version 1.2.0 adds the memory, the number pad keys and the reduced mode described above. See [verification](VERIFICATION.md) for the tested controls and runner coverage.
 
 ## Source and release package
 

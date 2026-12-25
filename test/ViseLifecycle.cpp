@@ -20,6 +20,8 @@ struct State {
     unsigned id{};
     unsigned hooks{};
     bool tick{};
+    vise_tick_fn on_tick{};
+    unsigned natives{};
     bool refuse_tick{};
     bool live[8]{};
 };
@@ -62,6 +64,7 @@ vise_status_t VISE_CALL register_tick(void* ctx, vise_tick_fn fn, void*, vise_ha
     if (!fn || state.refuse_tick)
         return VISE_ERR_INVALID_ARG;
     state.tick = true;
+    state.on_tick = fn;
     *handle = {1, 1};
     return VISE_OK;
 }
@@ -120,8 +123,31 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     api.abi_minor = VISE_ABI_MINOR;
 
+    // An unknown build without natives is refused. With them it runs, but without a single hook.
     state.timestamp = 1;
     if (init(&api, &info) == VISE_OK || state.hooks || state.tick)
+        return 1;
+    api.query_capability = [](void*, vise_str_view_t name, int32_t* present) -> vise_status_t {
+        *present = std::string_view(name.data, name.len) == "natives";
+        return VISE_OK;
+    };
+    api.invoke_native = [](void* ctx, uint64_t, vise_native_ctx_v1* call) -> vise_status_t {
+        ++static_cast<State*>(ctx)->natives;
+        call->return_count = 1;
+        call->returns[0] = 0;
+        return VISE_OK;
+    };
+    if (init(&api, &info) != VISE_OK || state.hooks || !state.tick)
+        return 1;
+    // Nothing of the image but the two resolvers is mapped, so any fixed address read here would crash.
+    for (int i = 0; i < 3; ++i) {
+        state.on_tick(nullptr, 0.016);
+        Sleep(600);
+    }
+    if (!state.natives || state.hooks)
+        return 1;
+    shutdown(&api);
+    if (state.tick)
         return 1;
     state = {image, outfit_builder};
     if (init(&api, &info) == VISE_OK || state.hooks || state.tick)

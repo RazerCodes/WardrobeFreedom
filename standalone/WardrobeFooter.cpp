@@ -179,7 +179,8 @@ void tick_wardrobe_footer() {
         game_ui.size < offsetof(vise_gameui_api_v1, text_clear) + sizeof(game_ui.text_clear) ||
         !game_ui.text_set)
         return;
-    const auto controller_status = game_ui.text_set(game_ui.ctx, l3_label_hash, "Toggle upper / R3: Toggle lower");
+    // The row draws its L3 icon behind the text. The title turns the token into its own R3 icon.
+    const auto controller_status = game_ui.text_set(game_ui.ctx, l3_label_hash, "Toggle lower ~INPUT_FRONTEND_RS~   Toggle upper");
     const auto status = controller_status == VISE_OK
         ? game_ui.text_set(game_ui.ctx, keyboard_label_hash, "U: Toggle upper / O: Toggle lower")
         : controller_status;
