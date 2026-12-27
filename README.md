@@ -30,3 +30,5 @@ The current standalone targets the GTA VI 1.0.2.1 wardrobe interfaces and VISE 0
 - [Standalone source](standalone/) and [tests](test/) are built with [CMake](CMakeLists.txt).
 
 A distribution ZIP contains `WardrobeFreedom.asi`, the package guide, verification notes, MIT license and third-party notices. GitHub lists uploaded packages under [Releases](https://github.com/RazerCodes/WardrobeFreedom/releases). A GitHub-generated source ZIP contains the tracked source files and documentation. To build the ASI from source, follow the CMake commands in the package guide.
+
+gta6repo-claim-71d6d977349ea3
