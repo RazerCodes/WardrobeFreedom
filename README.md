@@ -1,34 +1,49 @@
 # Wardrobe Freedom
 
-Wardrobe Freedom adds upper- and lower-clothing toggles to the original GTA VI Story Mode wardrobe. It also suppresses automatic replacement of eligible pieces and preserves Lucia's stock body layers during supported accessory changes.
+Wardrobe Freedom extends the native wardrobe, Outfit wheel, vehicle wardrobe, safehouse mirror, shower and Lucia body shape in GTA VI Story Mode.
 
-## License
+## Installation
 
-Wardrobe Freedom is released under the [MIT License](LICENSE). Anyone can use, copy, modify, redistribute, or integrate the wardrobe system and source code into their own mods, including commercial projects. Keep the copyright and license notices with copies or substantial portions of the code. See [Third-party notices](THIRD-PARTY-NOTICES.md) for applicable notices.
+- Requirements are Windows x64, GTA VI Story Mode 1.0.2.1, and VISE 0.9.8 or a compatible host. The native Wardrobe Freedom settings page requires VISE 1.2.0 with Native Settings Pages.
+- Close the game and extract the package into the runner's VISE directory. Keep both the ASI and `plugins/WardrobeFreedom/mirror.txt` at their packaged paths.
+- On upgrading, replace the previous `WardrobeFreedom.asi`. If an earlier Wardrobe Freedom build installed `scripts/mirror_tracker.luau`, disable that legacy script and keep its existing `scripts/.data/mirror_tracker.json` for import.
+- Use one provider for each feature.
 
-## Install and use
+## Controls
 
-1. Extract `WardrobeFreedom.asi` from the distribution ZIP into the runner's VISE plugin folder. Better Larp uses `%LOCALAPPDATA%\larp-more-better\bin\plugins`.
-2. If updating, replace the existing `WardrobeFreedom.asi`. Use Leonida Extras by itself if you already use its integrated wardrobe features.
-3. Restart the runner and open a Safehouse wardrobe. When the wardrobe shows the upper-clothing action, **L3** toggles the upper clothing. **R3** toggles the lower clothing. **A** still selects or wears the highlighted item. On pages that assign **L3** to Rename, the original action takes priority.
+| Where | What to use |
+|---|---|
+| Outfit wheel, Items → Outfits, on foot | L3/U for upper clothing and R3/O for lower clothing. Use the native B/Ctrl action to tie or loosen supported hairstyles. |
+| Safehouse wardrobe | Use L3/U or R3/O when the clothing footer offers the actions. The game's Rename action takes priority. Supports 20 saved outfits per character by default. |
+| Lucia's Underwear entry | Enable **Always without underwear** with the extra action in the original wardrobe. The option applies when highlighting and wearing the stock underwear outfit. |
+| Pause → Wardrobe Freedom → Körperform → Lucia | Enable the adjustment and set Brustumfang or Brustfülle from 0 to 100. Uses VISE 1.2.0 Native Settings Pages. |
+| Vehicle wardrobe | The native Add to Trunk menu supports 10 outfits by default. |
+| Safehouse mirror | Reuse recorded salon or barber styles for free in the original mirror. Eligible magazine styles still use the game's unlock conditions. |
+| Shower | Orbit with the mouse or right stick. Zoom with the mouse wheel or left/right on the D-pad. Use L3/U to open or finish grooming, left/right to switch variants, and R3/O to reset. |
 
-Press **U** to toggle upper clothing and **O** to toggle lower clothing on the keyboard. The original wardrobe footer changes its hints as you switch between keyboard and controller. With a controller it shows the game's own R3 and L3 icons. Controller buttons **L3** and **R3** still work.
+The native Wardrobe Freedom pause page groups key layout, outfit limits, Lucia body shape and the shower camera. It uses VISE 1.2.0 Native Settings Pages. Older hosts retain the original key-layout switch. The hairstyle toggle, removed clothing and shower grooming use story-save data. Hairstyle restoration also requires the same base hairstyle. The older global removed-clothes text file from v1.2 is not imported into individual story saves. A style bought before the mirror tracker ran may need to be reacquired if the game no longer records it.
 
-## Clothes are remembered, and the wardrobe is optional
+Outfit limits and the shower camera apply after a restart. The page uses the existing keys in `plugins/WardrobeFreedom.ini`:
 
-- Removed clothes are saved in `WardrobeFreedom.removed.txt` next to the ASI, separately for each character and outfit. After a restart or a character switch, the same toggle brings back exactly the pieces that were taken off. Nothing is restored if the outfit is a different one or the region is already dressed.
-- On foot, **Num 7** toggles the upper clothing and **Num 9** the lower clothing without opening the wardrobe. The keys do nothing in vehicles, while a VISE menu is open or while Shift, Ctrl or Alt is held.
-- On a GTA VI build other than 1.0.2.1 the mod installs no hooks. Only Num 7 and Num 9 work there, using native functions, and the game may put clothes back on by itself. This mode has not been run in-game.
+```ini
+[SavedOutfits]
+Limit=20
 
-The current standalone targets the GTA VI 1.0.2.1 wardrobe interfaces and VISE 0.9.8 or a compatible VISE host with ABI 1.10. Version 1.2.0 adds the memory, the number pad keys and the reduced mode described above. See [verification](VERIFICATION.md) for the tested controls and runner coverage.
+[TrunkOutfits]
+Limit=10
 
-## Source and release package
+[Shower]
+Camera=1
+```
 
-- [Package guide](WardrobeFreedom-README.md) contains the detailed controls, build commands and credits.
-- [Verification](VERIFICATION.md) records the artifact hash and test results.
-- [Third-party notices](THIRD-PARTY-NOTICES.md) records the dependencies and their licenses.
-- [Standalone source](standalone/) and [tests](test/) are built with [CMake](CMakeLists.txt).
+The supported limits are 10–31 wardrobe slots and 5–200 vehicle slots. Reducing the wardrobe limit can remove above-limit entries when the game next saves. Items above a reduced vehicle limit are hidden while that limit is active.
 
-A distribution ZIP contains `WardrobeFreedom.asi`, the package guide, verification notes, MIT license and third-party notices. GitHub lists uploaded packages under [Releases](https://github.com/RazerCodes/WardrobeFreedom/releases). A GitHub-generated source ZIP contains the tracked source files and documentation. To build the ASI from source, follow the CMake commands in the package guide.
+## Language and translations
 
-gta6repo-claim-71d6d977349ea3
+Open **Pause → Wardrobe Freedom → General / Allgemein** to select a language. English and German are built in. Spanish, French, Italian, Brazilian Portuguese and Polish ship as additional language files. The selection is saved as `[General] Language` in `plugins/WardrobeFreedom.ini`. Reopen the settings page to see the translated tab names.
+
+To add a language, copy `translation.lang.example` in `plugins/WardrobeFreedom/Translations/`, rename it to a language code such as `nl.lang`, and translate the values. Save the file as UTF-8. Restart the game and select the new language. Missing custom strings use English. The README in the translations folder describes the file format.
+
+## Source
+
+The source builds with Visual Studio 2022 x64, CMake 3.24 or newer, and the VISE SDK source tree (1.2.0 for the native Settings page) passed as `VISE_SOURCE_DIR`. See the [changelog](CHANGELOG.md), [release notes](RELEASE-NOTES.md), [MIT license](LICENSE) and [credits](CREDITS.md).

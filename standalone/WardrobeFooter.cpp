@@ -1,4 +1,6 @@
+#include "WardrobeLocale.h"
 #include "WardrobeOutfitAction.h"
+#include "WardrobeSettings.h"
 
 #include <windows.h>
 #include <vise.hpp>
@@ -19,6 +21,9 @@ constexpr uint32_t keyboard_label_hash = 0xE6F3A11C;
 constexpr uint32_t footer_registration_field = 0xC4AACF62;
 constexpr uint32_t footer_registration_offset = 0xCC;
 constexpr std::array<uint32_t, 3> l3_offsets{0x70, 0x71, 0x74};
+constexpr std::array<uint32_t, 3> underwear_offsets{0x88, 0x89, 0x8C};
+constexpr uint32_t underwear_on_label = 0x99F584BB;
+constexpr uint32_t underwear_off_label = 0xD4F1B9C9;
 
 using RegisterField = void(uint32_t, const void*, const void*);
 using FieldOwner = const uint8_t*(const void*, uint8_t*);
@@ -32,10 +37,16 @@ vise::Host host{nullptr};
 vise_gameui_api_v1 game_ui{};
 std::atomic<bool> label_ready{};
 std::atomic<uint32_t> l3_footer_context{};
+std::atomic<uint32_t> underwear_footer_context{};
+std::atomic<bool> underwear_label_ready{};
+const uint8_t* underwear_caption_owner{};
+uint32_t underwear_previous_caption{};
 std::atomic<const uint8_t*> registered_footer{};
 std::atomic<const uint8_t*> active_caption_field{};
 std::atomic<uint32_t> desired_caption{l3_label_hash};
 bool pending_label{};
+bool previous_layout{};
+size_t previous_language{};
 uintptr_t image_base{};
 
 bool label_fields(uint8_t* fields, uint32_t context) {
@@ -97,17 +108,63 @@ void notify_footer(const uint8_t* fields) {
         notify_original(fields + offset);
 }
 
+void update_underwear_footer(uint8_t* fields, uint32_t context) {
+    __try {
+        uint32_t current{};
+        std::memcpy(&current, fields + underwear_offsets[2], sizeof(current));
+        const bool ours = current == underwear_on_label || current == underwear_off_label;
+        const bool visible = context && wardrobe_underwear_focus() == context &&
+            underwear_label_ready.load(std::memory_order_acquire);
+        // The game can keep a caption in both hidden and disabled fields.
+        // Only a shown or enabled stock action occupies the native button.
+        if (!ours && (fields[underwear_offsets[0]] || fields[underwear_offsets[1]])) {
+            underwear_footer_context = 0;
+            if (underwear_caption_owner == fields) {
+                underwear_caption_owner = nullptr;
+                underwear_previous_caption = 0;
+            }
+            return;
+        }
+        underwear_footer_context = visible ? context : 0;
+        if (!visible && !ours)
+            return;
+        if (visible && !ours) {
+            underwear_caption_owner = fields;
+            underwear_previous_caption = current;
+        }
+        const uint32_t original = underwear_caption_owner == fields ? underwear_previous_caption : 0;
+        const uint32_t label = visible ? (wardrobe_underwear_enabled() ? underwear_on_label :
+            underwear_off_label) : original;
+        if (!visible && underwear_caption_owner == fields) {
+            underwear_caption_owner = nullptr;
+            underwear_previous_caption = 0;
+        }
+        const uint8_t flag = visible ? 1 : 0;
+        if (current == label && fields[underwear_offsets[0]] == flag &&
+            fields[underwear_offsets[1]] == flag)
+            return;
+        std::memcpy(fields + underwear_offsets[2], &label, sizeof(label));
+        fields[underwear_offsets[0]] = fields[underwear_offsets[1]] = flag;
+        for (const auto offset : underwear_offsets)
+            notify_original(fields + offset);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        underwear_footer_context = 0;
+    }
+}
+
 void observe_change(const void* field) {
     uint32_t offset{};
     const auto* fields = registered_footer.load(std::memory_order_acquire) && field_offset(field, offset)
         ? static_cast<const uint8_t*>(field) - offset : nullptr;
     // The title can notify an active UI copy after registering the footer template.
     const auto changed = fields && update_footer(fields);
-    if (fields && l3_footer_context.load(std::memory_order_acquire))
+    if (fields)
         active_caption_field.store(fields + l3_offsets[2], std::memory_order_release);
     notify_original(field);
     if (changed)
         notify_footer(fields);
+    if (fields)
+        update_underwear_footer(const_cast<uint8_t*>(fields), native_wardrobe_context(image_base));
 }
 
 void observe_registration(uint32_t name, const void* value, const void* field) {
@@ -121,10 +178,12 @@ void observe_registration(uint32_t name, const void* value, const void* field) {
 
     const auto* fields = static_cast<const uint8_t*>(field) - offset;
     l3_footer_context.store(0, std::memory_order_release);
-    active_caption_field.store(nullptr, std::memory_order_release);
+    underwear_footer_context = 0;
+    active_caption_field.store(fields + l3_offsets[2], std::memory_order_release);
     registered_footer.store(fields, std::memory_order_release);
     if (update_footer(fields))
         notify_footer(fields);
+    update_underwear_footer(const_cast<uint8_t*>(fields), native_wardrobe_context(image_base));
 }
 
 }
@@ -165,12 +224,40 @@ void set_wardrobe_keyboard_prompt(bool keyboard) {
 
 void tick_wardrobe_footer() {
     const auto claimed = l3_footer_context.load(std::memory_order_acquire);
-    if (claimed && claimed != active_wardrobe_context(image_base)) {
-        l3_footer_context.store(0, std::memory_order_release);
-        active_caption_field.store(nullptr, std::memory_order_release);
+    const auto context = active_wardrobe_context(image_base);
+    const auto* caption = active_caption_field.load(std::memory_order_acquire);
+    uint32_t caption_offset{};
+    if (field_offset(caption, caption_offset) && caption_offset == l3_offsets[2])
+        update_underwear_footer(const_cast<uint8_t*>(caption - caption_offset), native_wardrobe_context(image_base));
+    else
+        underwear_footer_context = 0;
+    if (claimed != context) {
+        const auto* field = active_caption_field.load(std::memory_order_acquire);
+        uint32_t offset{};
+        if (claimed)
+            l3_footer_context.store(0, std::memory_order_release);
+        if (field_offset(field, offset) && offset == l3_offsets[2]) {
+            auto* fields = const_cast<uint8_t*>(field - offset);
+            uint32_t current{};
+            std::memcpy(&current, field, sizeof current);
+            if (!context && (current == l3_label_hash || current == keyboard_label_hash)) {
+                std::memset(fields + l3_offsets[2], 0, sizeof current);
+                fields[l3_offsets[0]] = fields[l3_offsets[1]] = 0;
+                notify_footer(fields);
+            } else if (context && update_footer(fields)) {
+                notify_footer(fields);
+            }
+        }
     }
-    if (!pending_label)
+    const auto alternate = alternate_wardrobe_keys();
+    pending_label |= languages.index() != previous_language;
+    if (!pending_label) {
+        if (alternate != previous_layout && game_ui.text_set &&
+            game_ui.text_set(game_ui.ctx, keyboard_label_hash, alternate
+                ? text(TextId::footer_alt) : text(TextId::footer_keys)) == VISE_OK)
+            previous_layout = alternate;
         return;
+    }
     using GetGameUi = int (VISE_CALL*)(void*, uint32_t);
     const auto core = GetModuleHandleW(L"vise_core.dll");
     const auto get_ui = core ? reinterpret_cast<GetGameUi>(
@@ -180,13 +267,21 @@ void tick_wardrobe_footer() {
         !game_ui.text_set)
         return;
     // The row draws its L3 icon behind the text. The title turns the token into its own R3 icon.
-    const auto controller_status = game_ui.text_set(game_ui.ctx, l3_label_hash, "Toggle lower ~INPUT_FRONTEND_RS~   Toggle upper");
+    const auto controller_status = game_ui.text_set(game_ui.ctx, l3_label_hash, text(TextId::footer_pad));
     const auto status = controller_status == VISE_OK
-        ? game_ui.text_set(game_ui.ctx, keyboard_label_hash, "U: Toggle upper / O: Toggle lower")
+        ? game_ui.text_set(game_ui.ctx, keyboard_label_hash, alternate
+            ? text(TextId::footer_alt) : text(TextId::footer_keys))
         : controller_status;
     if (status == VISE_ERR_UNAVAILABLE)
         return;
+    const auto on_status = game_ui.text_set(game_ui.ctx, underwear_on_label, text(TextId::underwear_on));
+    const auto off_status = game_ui.text_set(game_ui.ctx, underwear_off_label, text(TextId::underwear_off));
+    if (on_status == VISE_ERR_UNAVAILABLE || off_status == VISE_ERR_UNAVAILABLE)
+        return;
+    underwear_label_ready = on_status == VISE_OK && off_status == VISE_OK;
     pending_label = false;
+    previous_layout = alternate;
+    previous_language = languages.index();
     label_ready.store(status == VISE_OK, std::memory_order_release);
     host.log(status == VISE_OK ? VISE_LOG_INFO : VISE_LOG_WARN, status == VISE_OK
         ? "Wardrobe Freedom: native wardrobe footer ready"
@@ -197,12 +292,22 @@ uint32_t wardrobe_l3_footer_context() {
     return l3_footer_context.load(std::memory_order_acquire);
 }
 
+uint32_t wardrobe_underwear_footer_context() {
+    return underwear_footer_context.load(std::memory_order_acquire);
+}
+
 void stop_wardrobe_footer() {
+    underwear_caption_owner = nullptr;
+    underwear_previous_caption = 0;
+    underwear_footer_context = 0;
+    underwear_label_ready = false;
     pending_label = false;
     label_ready.store(false, std::memory_order_release);
     if (game_ui.text_clear) {
         game_ui.text_clear(game_ui.ctx, l3_label_hash);
         game_ui.text_clear(game_ui.ctx, keyboard_label_hash);
+        game_ui.text_clear(game_ui.ctx, underwear_on_label);
+        game_ui.text_clear(game_ui.ctx, underwear_off_label);
     }
     game_ui = {};
     desired_caption.store(l3_label_hash, std::memory_order_release);

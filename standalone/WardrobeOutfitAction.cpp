@@ -1,13 +1,21 @@
 #include "WardrobeOutfitAction.h"
+#include "WardrobeLocale.h"
 #include "BodyLayers.h"
 #include "WardrobeMemory.h"
+#include "WardrobeUnderwear.h"
+#include "WardrobeSettings.h"
+#include "WardrobeWheel.h"
+#include "WardrobeHair.h"
+#include "WardrobeStandSession.h"
 
 #include <vise_natives.hpp>
+#include <vise_game.hpp>
 #include <vise/game_input_pad.hpp>
 #include <wardrobe_catalog_data.hpp>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <span>
 #include <cstring>
 #include <cstdio>
@@ -55,7 +63,16 @@ struct OutfitItems {
     bool operator==(const OutfitItems&) const = default;
 };
 
-enum class Removal { Upper, Lower, RestoreUpper, RestoreLower, Preserve };
+bool same_pieces(const OutfitItems& left, const OutfitItems& right) {
+    return left.count == right.count &&
+        std::is_permutation(left.items.begin(), left.items.begin() + left.count, right.items.begin());
+}
+
+enum class Removal { Upper, Lower, RestoreUpper, RestoreLower, Preserve, WithoutUnderwear, RestoreUnderwear };
+
+bool temporary_underwear_action(Removal removal) {
+    return removal == Removal::WithoutUnderwear || removal == Removal::RestoreUnderwear;
+}
 
 struct Action {
     uint32_t context{};
@@ -85,7 +102,29 @@ struct OutfitGuard {
 
 OutfitGuard outfit_guard{};
 RemovedClothes removed_clothes{};
-bool removed_clothes_open{};
+OutfitSave outfit_save{};
+UnderwearPreference underwear;
+OutfitSave underwear_save{"WardrobeFreedom.LuciaUnderwear"};
+std::atomic<uint32_t> underwear_focus{};
+std::atomic<bool> underwear_enabled{};
+struct UnderwearWear {
+    vise::NativeHandle actor{};
+    uint32_t context{};
+    uint64_t revision{};
+    ULONGLONG deadline{};
+};
+UnderwearWear underwear_wear{};
+OutfitItems underwear_before{}, underwear_after{};
+vise::NativeHandle underwear_actor{};
+bool restore_underwear{};
+bool probe_underwear{};
+uint32_t previous_underwear_context{};
+uint32_t previous_underwear_worn{};
+ULONGLONG underwear_transition_until{};
+ULONGLONG underwear_recheck_until{};
+ULONGLONG next_underwear_check{};
+ULONGLONG next_underwear_preview{};
+vise_gameui_api_v1 save_ui{};
 ULONGLONG next_recall{};
 ULONGLONG verify_restored_at{};
 struct GameNativeCall {
@@ -107,20 +146,53 @@ struct Selection {
     ULONGLONG deadline{};
 };
 Selection stock_selection{};
+struct PendingPreview {
+    uint32_t context{}, character{}, selected_outfit{}, collection{};
+    vise::NativeHandle wearer{}, appearance{};
+    OutfitItems original{}, changed{};
+    uint64_t selection_revision{}, deadline{}, check_at{};
+    bool submitted{}, verified{}, watch_equip{}, reapplied{}, preview_only{};
+};
+PendingPreview pending_preview;
+uint64_t preview_selection_revision{};
 uint32_t preview_context{};
+std::atomic<uint32_t> clothing_preview_context{};
 vise::NativeHandle preview_actor{};
 struct PendingRestore {
     Selection selection{};
     ULONGLONG settle_deadline{};
     ULONGLONG next_sample{};
     bool layer_only{};
+    uint32_t hair_piece{};
 };
 PendingRestore pending_restore{};
+struct HairRedress {
+    vise::NativeHandle ped{};
+    uint32_t character{}, outfit{}, piece{};
+    uint64_t settle_at{};
+};
+HairRedress hair_redress{};
+WheelChoice deferred_wheel_choice{};
+bool previous_drop_held{};
 uint64_t last_player_apply{};
 ULONGLONG next_layer_watch{};
 ULONGLONG next_layer_event_probe{};
 vise_handle_t stock_commit_hook{};
 uintptr_t hook_image{};
+using ShopEvent = void(uint32_t, const void*, uint16_t);
+ShopEvent* stock_shop_event{};
+vise_handle_t shop_event_hook{};
+WardrobeStandSession wardrobe_stand;
+
+void observe_shop_event(uint32_t event, const void* data, uint16_t size) {
+    if ((event == WardrobeStandSession::opened || event == WardrobeStandSession::closed) &&
+        data && size >= sizeof(uint32_t)) {
+        uint32_t stand{};
+        std::memcpy(&stand, data, sizeof stand);
+        wardrobe_stand.observe(event, stand, GetTickCount());
+    }
+    stock_shop_event(event, data, size);
+}
 
 uint32_t previous_context{};
 uint32_t pressed_sticks{};
@@ -131,10 +203,12 @@ uint32_t previous_pad_buttons{};
 bool previous_pad_motion{};
 bool previous_keyboard_focus{};
 bool keyboard_prompt{};
+bool previous_keyboard_layout{};
+bool previous_wheel_input{};
 
-constexpr std::array<int, 15> wardrobe_keys{
+constexpr std::array<int, 16> wardrobe_keys{
     'U', 'O', VK_RETURN, VK_ESCAPE, VK_BACK, VK_SPACE, VK_UP, VK_DOWN, VK_LEFT,
-    VK_RIGHT, 'W', 'A', 'S', 'D', VK_LBUTTON
+    VK_RIGHT, 'W', 'A', 'S', 'D', VK_LBUTTON, VK_CONTROL
 };
 
 struct KeyboardState {
@@ -142,11 +216,6 @@ struct KeyboardState {
     bool focused{};
     bool modified{};
 };
-
-// Outside the wardrobe, on foot: Num 7 changes the top, Num 9 the bottom.
-constexpr std::array<int, 2> outside_keys{VK_NUMPAD7, VK_NUMPAD9};
-uint32_t previous_outside{};
-bool previous_outside_focus{};
 
 template <size_t N>
 KeyboardState read_keys(const std::array<int, N>& watched) {
@@ -179,7 +248,12 @@ KeyboardState read_keys(const std::array<int, N>& watched) {
 }
 
 KeyboardState read_keyboard() {
-    return read_keys(wardrobe_keys);
+    auto watched = wardrobe_keys;
+    if (alternate_wardrobe_keys()) {
+        watched[0] = 'J';
+        watched[1] = 'K';
+    }
+    return read_keys(watched);
 }
 
 constexpr uint32_t outfit_key_actions(uint32_t pressed, bool modified) {
@@ -340,11 +414,80 @@ bool read_worn_outfit(vise::Host host, vise::NativeHandle ped, OutfitItems& curr
 
 bool same_outfit(vise::Host host) {
     OutfitItems current{};
-    return read_worn_outfit(host, action.ped, current) && current == action.original;
+    return read_worn_outfit(host, action.ped, current) &&
+        (temporary_underwear_action(action.removal) ? same_pieces(current, action.original) : current == action.original);
 }
 
 // Inventory layout and the native unequip entry are the Scarlett wardrobe
 // interfaces used by VISE's MIT-licensed wardrobe provider.
+namespace grooming {
+struct Option {
+    uint32_t item;
+    const char* title;
+    bool selectable{true};
+};
+constexpr std::array choices{
+    Option{0x1058A252u, "Lucia 1"},
+    Option{0x87F58D72u, "Lucia 1", false},
+    Option{0x76978833u, "Jason 1"},
+    Option{0x5A0A328Bu, "Jason 1", false},
+    Option{0xD3D9803Du, "Jason 3"},
+    Option{0, "Glatt"}
+};
+constexpr uint64_t family = 0x44E21C90ull;
+constexpr size_t unknown = choices.size();
+
+size_t current_style(const OutfitItems& items) {
+    size_t index = choices.size() - 1;
+    for (size_t i = 0; i < items.count; ++i) {
+        const auto item = items.items[i];
+        for (size_t k = 0; k < choices.size() - 1; ++k) {
+            if (static_cast<uint32_t>(item) != choices[k].item)
+                continue;
+            if ((item >> 32) != family || index != choices.size() - 1)
+                return unknown;
+            index = k;
+        }
+    }
+    return index;
+}
+
+GroomingPreferences preferences;
+OutfitSave save{"WardrobeFreedom.ShowerGrooming"};
+
+bool is_variant(uint64_t pair) {
+    return (pair >> 32) == family && item_id(pair) &&
+        std::any_of(choices.begin(), choices.end(), [&](const Option& option) {
+            return option.item == item_id(pair);
+        });
+}
+
+std::optional<uint32_t> preferred(uint32_t character) {
+    const auto item = preferences.get(character == jason);
+    if (!item || std::none_of(choices.begin(), choices.end(), [&](const Option& option) {
+            return option.item == *item;
+        }))
+        return std::nullopt;
+    return item;
+}
+
+bool replace(vise::Host host, uint32_t collection, const OutfitItems& worn, uint32_t wanted) {
+    bool found{};
+    for (size_t i = 0; i < worn.count; ++i) {
+        const auto pair = worn.items[i];
+        if (!is_variant(pair))
+            continue;
+        if (item_id(pair) == wanted) {
+            found = true;
+        } else if (!get(host, MISC::_REMOVE_OUTFIT_COLLECTION_ITEM, {collection, pair})) {
+            return false;
+        }
+    }
+    return !wanted || found ||
+        get(host, MISC::_INSERT_OUTFIT_COLLECTION_ITEM, {collection, (family << 32) | wanted});
+}
+}
+
 bool has_pair(const OutfitItems& items, uint64_t pair) {
     return std::find(items.items.begin(), items.items.begin() + items.count, pair) !=
            items.items.begin() + items.count;
@@ -376,7 +519,7 @@ uint8_t present_layers(const OutfitItems& items) {
     const auto end = items.items.begin() + items.count;
     for (const auto& layer : body_layers) {
         if (std::any_of(items.items.begin(), end, [&layer](auto pair) {
-                return item_id(pair) == item_id(layer.pair);
+                return item_id(pair) == item_id(layer.pair) || (layer.flag == lower_hair && grooming::is_variant(pair));
             }))
             mask |= layer.flag;
     }
@@ -410,7 +553,8 @@ bool layer_loss(uint64_t pair) {
     if ((outfit_guard.owned_layers & upper_detail) && is_hidden_upper_layer(pair))
         return true;
     return std::any_of(body_layers.begin(), body_layers.end(), [pair](const auto& layer) {
-        return (outfit_guard.owned_layers & layer.flag) && item_id(pair) == item_id(layer.pair);
+        return (outfit_guard.owned_layers & layer.flag) &&
+            (item_id(pair) == item_id(layer.pair) || (layer.flag == lower_hair && grooming::is_variant(pair)));
     });
 }
 
@@ -429,7 +573,7 @@ void retain_removals() {
     saved = {};
     for (size_t i = 0; i < action.original.count; ++i) {
         const auto pair = action.original.items[i];
-        if (!has_pair(action.filtered, pair) && !has_pair(saved, pair) &&
+        if (!grooming::is_variant(pair) && !has_pair(action.filtered, pair) && !has_pair(saved, pair) &&
             saved.count < saved.items.size())
             saved.items[saved.count++] = pair;
     }
@@ -477,30 +621,59 @@ bool stock_succeeded(const GameNativeCall* call) {
     return call && call->result && static_cast<uint32_t>(call->result[0]) != 0;
 }
 
+bool is_clothing_preview(uint32_t item) {
+    using namespace vise_menu::wardrobe_catalog;
+    constexpr std::array saved_outfits{
+        0x08BD7232u, 0x1B501757u, 0x698933ECu, 0x5B4B9771u, 0x4CD67A87u,
+        0x3EAFDE3Au, 0xB20AC4EEu, 0xA518AB0Au, 0x967E0DD5u, 0x4C28756Bu};
+    const auto* entry = find_wardrobe_item(item);
+    return (entry && kWardrobeCategories[entry->category_idx].group == 0) ||
+        (item & 0xFFFF0000u) == 0x5AFD0000u ||
+        std::find(saved_outfits.begin(), saved_outfits.end(), item) != saved_outfits.end();
+}
+
 void observe_preview_apply(GameNativeCall* call) {
     const std::unique_lock lock(action_lock, std::try_to_lock);
     const auto context = lock && call && call->args && call->arg_count == 7 ? wardrobe_context(hook_image) : 0;
     const OutfitPreviewScope scope(context ? vise::NativeHandle{call->args[2], call->args[3]} : vise::NativeHandle{});
     stock_preview_apply(call);
-    if (!context || !stock_succeeded(call))
+    if (!context)
         return;
 
+    const auto selected = call->args[1];
+    const bool success = stock_succeeded(call);
+    if (selected)
+        ++preview_selection_revision;
+    if (selected)
+        clothing_preview_context.store(success && is_clothing_preview(static_cast<uint32_t>(selected))
+                                           ? context : 0, std::memory_order_release);
+    if (!success)
+        return;
     preview_context = context;
     preview_actor = {call->args[2], call->args[3]};
-    const auto selected = call->args[1];
     if (outfit_guard.ped.valid() && selected)
         stock_selection = {context, selected, GetTickCount64() + 15'000};
 }
 
 void observe_quick_apply(GameNativeCall* call) {
     const std::unique_lock lock(action_lock, std::try_to_lock);
+    const auto context = lock && call && call->args && call->arg_count == 5
+        ? active_wardrobe_context(hook_image) : 0;
+    const vise::NativeHandle target = context ? vise::NativeHandle{call->args[2], call->args[3]}
+                                              : vise::NativeHandle{};
+    const OutfitPreviewScope scope(target);
     stock_quick_apply(call);
-    if (!lock || !outfit_guard.ped.valid() || action.collection || !call || !call->args ||
+    if (context && call->args[1])
+        ++preview_selection_revision;
+    if (context && stock_succeeded(call) && target.valid() && target != outfit_guard.ped) {
+        preview_context = context;
+        preview_actor = target;
+    }
+    if (!lock || !outfit_guard.ped.valid() || action.collection || hair_redress.ped.valid() || !call || !call->args ||
         call->arg_count < 4 || wardrobe_context(hook_image) || !stock_succeeded(call))
         return;
-    const vise::NativeHandle target{call->args[2], call->args[3]};
     const auto selected = call->args[1];
-    if (target != outfit_guard.ped)
+    if (vise::NativeHandle{call->args[2], call->args[3]} != outfit_guard.ped)
         return;
 
     const auto now = GetTickCount64();
@@ -513,7 +686,7 @@ void observe_quick_apply(GameNativeCall* call) {
 void observe_stock_commit(GameNativeCall* call) {
     const std::unique_lock lock(action_lock, std::try_to_lock);
     stock_commit(call);
-    if (!lock || !outfit_guard.ped.valid() || action.collection || !call || !call->args ||
+    if (!lock || !outfit_guard.ped.valid() || action.collection || hair_redress.ped.valid() || !call || !call->args ||
         call->arg_count != 3 || static_cast<uint32_t>(call->args[0]) != outfit_guard.character || !stock_succeeded(call))
         return;
 
@@ -601,6 +774,61 @@ bool matches_stock_selection(const OutfitItems& current, uint64_t selected) {
            selected_category_changed;
 }
 
+bool matches_hair_redress(const OutfitItems& current, uint32_t hair_piece) {
+    const auto compatible = [&](const OutfitItems& from, const OutfitItems& to) {
+        const auto end = from.items.begin() + from.count;
+        return std::all_of(from.items.begin(), end, [&](uint64_t pair) {
+            return item_id(pair) == hair_piece || layer_loss(pair) ||
+                   was_removed(pair) || has_pair(to, pair);
+        });
+    };
+    return compatible(outfit_guard.worn, current) && compatible(current, outfit_guard.worn);
+}
+
+void change_wheel_hair(vise::Host host, vise::NativeHandle ped, uint64_t now, bool restore_saved = false) {
+    if (ped == outfit_guard.ped && outfit_guard.outfit && (outfit_guard.upper.count || outfit_guard.lower.count)) {
+        const auto outfit = active_outfit(host, outfit_guard.character, true);
+        OutfitItems before{};
+        if (outfit == outfit_guard.outfit && read_worn_outfit(host, ped, before)) {
+            outfit_guard.worn = before;
+            hair_redress = {ped, outfit_guard.character, outfit, 0, now + 400};
+            pending_restore = {};
+        }
+    }
+    const auto piece = restore_saved ? restore_saved_hair(host, now) : toggle_outfit_wheel_hair(host);
+    if (hair_redress.ped.valid() && piece)
+        hair_redress.piece = piece;
+    else
+        hair_redress = {};
+}
+
+void settle_wheel_hair(vise::Host host, vise::NativeHandle ped, uint64_t now) {
+    if (!hair_redress.ped.valid() || now < hair_redress.settle_at)
+        return;
+    const auto refresh = hair_redress;
+    hair_redress = {};
+    if (ped != refresh.ped || story_character(host, ped) != refresh.character ||
+        !guard_matches(ped, refresh.character, refresh.outfit))
+        return;
+
+    OutfitItems current{};
+    const auto outfit = active_outfit(host, refresh.character, true);
+    if (!outfit || !read_worn_outfit(host, ped, current) ||
+        !matches_hair_redress(current, refresh.piece))
+        return;
+    if (outfit != refresh.outfit) {
+        for (const auto region : {0u, 1u}) {
+            if (const auto* saved = removed_clothes.find(refresh.character, refresh.outfit, region)) {
+                auto copy = *saved;
+                copy.outfit = outfit;
+                removed_clothes.remember(std::move(copy));
+            }
+        }
+        outfit_guard.outfit = outfit;
+    }
+    pending_restore = {{0, 0, now + 1'500}, now + 1'500, now, false, refresh.piece};
+}
+
 void begin_restore(vise::Host host, vise::NativeHandle ped) {
     const auto selected = pending_restore.selection.item;
     const bool from_wardrobe = pending_restore.selection.context != 0;
@@ -624,10 +852,17 @@ void begin_restore(vise::Host host, vise::NativeHandle ped) {
     OutfitItems filtered{};
     if (get(host, MISC::_COPY_PED_OUTFIT_TO_COLLECTION, {ped.lo, ped.hi, collection}) &&
         copy_items(host, collection, original)) {
-        if (layer_only ? changed_accessories_or_layer(original) : matches_stock_selection(original, selected)) {
-            const auto add_layers = preserve_body_layers() &&
+        const auto hair_piece = pending_restore.hair_piece;
+        const bool matching = hair_piece ? matches_hair_redress(original, hair_piece)
+            : layer_only ? changed_accessories_or_layer(original) : matches_stock_selection(original, selected);
+        if (matching) {
+            const auto preferred = grooming::preferred(outfit_guard.character);
+            const auto wanted_layers = preferred && !*preferred
+                ? static_cast<uint8_t>(outfit_guard.owned_layers & ~lower_hair) : outfit_guard.owned_layers;
+            auto add_layers = preserve_body_layers() &&
                 (!selected || is_accessory_or_footwear(category(selected)))
-                ? needed_layers(original, outfit_guard.owned_layers) : uint8_t{};
+                ? needed_layers(original, wanted_layers) : uint8_t{};
+            const bool bare_lower = !region_is_covered(original, BodyRegion::Lower);
             pending_restore = {};
             if (rebase) {
                 outfit_guard.outfit = worn_outfit;
@@ -655,8 +890,12 @@ void begin_restore(vise::Host host, vise::NativeHandle ped) {
                     break;
                 }
             }
+            if (preferred && bare_lower)
+                add_layers &= static_cast<uint8_t>(~lower_hair);
             if (valid && add_layers)
                 valid = insert_layers(host, collection, add_layers);
+            if (valid && preferred && bare_lower)
+                valid = grooming::replace(host, collection, original, *preferred);
             if (valid && copy_items(host, collection, filtered)) {
                 if (filtered == original) {
                     outfit_guard.worn = original;
@@ -743,6 +982,68 @@ bool action_context_matches(uint32_t context) {
     return context == action.context;
 }
 
+void release_pending_preview(vise::Host host) {
+    release(host, pending_preview.collection);
+    pending_preview = {};
+}
+
+bool preview_has_change(const OutfitItems& current, const OutfitItems& before, const OutfitItems& after) {
+    for (size_t i = 0; i < before.count; ++i)
+        if (!has_pair(after, before.items[i]) && has_pair(current, before.items[i]))
+            return false;
+    for (size_t i = 0; i < after.count; ++i)
+        if (!has_pair(before, after.items[i]) && !has_pair(current, after.items[i]))
+            return false;
+    return true;
+}
+
+void tick_pending_preview(vise::Host host, uint32_t context, vise::NativeHandle wearer, uint64_t now) {
+    if (!pending_preview.collection)
+        return;
+    if (pending_preview.context != context || pending_preview.wearer != wearer ||
+        pending_preview.selection_revision != preview_selection_revision ||
+        pending_preview.selected_outfit != active_outfit(host, pending_preview.character, false)) {
+        release_pending_preview(host);
+        return;
+    }
+    // Keep the loaded look while this row is shown. Releasing it immediately
+    // can drop streamed pieces even when the native accepted the appearance.
+    const bool watch_equip = pending_preview.watch_equip && now < pending_preview.deadline;
+    if ((pending_preview.verified && !watch_equip) || now < pending_preview.check_at)
+        return;
+    if (!pending_preview.appearance.valid())
+        pending_preview.appearance = get_handle(host, MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION, {pending_preview.collection});
+    if (pending_preview.submitted) {
+        const auto snapshot = new_collection(host);
+        OutfitItems current{};
+        const bool observed = snapshot && copy_closet_preview(host, context, wearer, snapshot) &&
+            copy_items(host, snapshot, current);
+        const bool previously_verified = pending_preview.verified;
+        if (observed)
+            pending_preview.verified = preview_has_change(current, pending_preview.original, pending_preview.changed);
+        release(host, snapshot);
+        if (pending_preview.verified) {
+            if (!previously_verified)
+                host.log(VISE_LOG_INFO, "wardrobe action: changed pieces confirmed on the native preview");
+            pending_preview.check_at = now + 250;
+            return;
+        }
+        if (observed && watch_equip && !pending_preview.reapplied &&
+            refresh_closet_preview(host, context, wearer, pending_preview.appearance) == PreviewRefresh::Applied)
+            pending_preview.reapplied = true;
+    } else if (pending_preview.appearance.valid() &&
+        get(host, MISC::_HAS_OUTFIT_REQUEST_LOADED, {pending_preview.appearance.lo, pending_preview.appearance.hi}) &&
+        refresh_closet_preview(host, context, wearer, pending_preview.appearance) == PreviewRefresh::Applied) {
+        pending_preview.submitted = true;
+    }
+    if (now >= pending_preview.deadline) {
+        host.log(VISE_LOG_WARN, "wardrobe action: changed pieces could not be confirmed on the native preview");
+        release_pending_preview(host);
+        return;
+    }
+    pending_preview.check_at = now + (pending_preview.submitted ? 250 : 60);
+}
+
 void finish(vise::Host host, uint32_t context, vise::NativeHandle ped) {
     if (action_context_matches(context) && ped == action.ped && GetTickCount64() < action.deadline) {
         if (!action.request.valid() ||
@@ -753,8 +1054,20 @@ void finish(vise::Host host, uint32_t context, vise::NativeHandle ped) {
             active_outfit(host, action.character, true) == action.worn_outfit && same_outfit(host) &&
             get(host, INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED,
                 {ped.lo, ped.hi, action.request.lo, action.request.hi, 0})) {
-            const auto stored = commit_worn_outfit(host);
+            const auto stored = temporary_underwear_action(action.removal) || commit_worn_outfit(host);
             if (stored) {
+                release_pending_preview(host);
+                if (context) {
+                    const auto now = GetTickCount64();
+                    pending_preview = {context, action.character, active_outfit(host, action.character, false),
+                        action.collection, ped, action.request, action.original, action.filtered,
+                        preview_selection_revision, now + 2'500};
+                    pending_preview.watch_equip = action.removal == Removal::WithoutUnderwear;
+                    if (pending_preview.watch_equip)
+                        pending_preview.deadline = now + 4'000;
+                    action.collection = 0;
+                    tick_pending_preview(host, context, ped, now);
+                }
                 switch (action.removal) {
                 case Removal::Upper:
                 case Removal::Lower:
@@ -769,6 +1082,15 @@ void finish(vise::Host host, uint32_t context, vise::NativeHandle ped) {
                         is_upper(action.removal) ? BodyRegion::Upper : BodyRegion::Lower));
                     outfit_guard.worn = action.filtered;
                     break;
+                case Removal::WithoutUnderwear:
+                    underwear_before = action.original;
+                    underwear_after = action.filtered;
+                    underwear_actor = ped;
+                    break;
+                case Removal::RestoreUnderwear:
+                    underwear_before = underwear_after = {};
+                    underwear_actor = {};
+                    break;
                 case Removal::Preserve:
                     outfit_guard.worn = action.filtered;
                     verify_restored_at = GetTickCount64() + 400;
@@ -782,6 +1104,8 @@ void finish(vise::Host host, uint32_t context, vise::NativeHandle ped) {
                 case Removal::Lower: message = "wardrobe action: R3 committed"; break;
                 case Removal::RestoreUpper: message = "wardrobe action: L3 restored upper clothing"; break;
                 case Removal::RestoreLower: message = "wardrobe action: R3 restored lower clothing"; break;
+                case Removal::WithoutUnderwear: message = "wardrobe underwear: applied without changing the saved outfit"; break;
+                case Removal::RestoreUnderwear: message = "wardrobe underwear: restored current outfit"; break;
                 case Removal::Preserve: message = action.added_layers
                     ? "wardrobe action: restored Lucia body layers after a quick-menu change"
                     : "wardrobe action: quick-menu change retained removals"; break;
@@ -794,6 +1118,254 @@ void finish(vise::Host host, uint32_t context, vise::NativeHandle ped) {
     }
     release(host, action.collection);
     action = {};
+}
+
+// Preview is only a focus hint. A separate worn slot and a positively
+// identified pair of garments are required before modifying the player.
+UnderwearPieces observed_underwear(const OutfitItems& outfit) {
+    UnderwearPieces result{};
+    for (size_t i = 0; i < outfit.count; ++i) {
+        const auto item = outfit.items[i];
+        if (is_hidden_upper_layer(item))
+            continue;
+        const auto kind = category(item);
+        if (kind == 6 || item_id(item) == lucia_stock_bra) {
+            if (result.upper)
+                return {};
+            result.upper = item;
+        } else if (kind == 13 || item_id(item) == lucia_stock_underwear) {
+            if (result.lower)
+                return {};
+            result.lower = item;
+        } else if (covers_region(kind, BodyRegion::Upper) || covers_region(kind, BodyRegion::Lower)) {
+            return {};
+        }
+    }
+    return result;
+}
+
+bool menu_press(vise::Host host, uint32_t control) {
+    return get(host, PAD::IS_CONTROL_JUST_PRESSED, {0, control}) ||
+           get(host, PAD::IS_CONTROL_JUST_PRESSED, {2, control});
+}
+
+void reset_underwear_session() {
+    underwear_focus = 0;
+    underwear_wear = {};
+    underwear_actor = {};
+    underwear_before = underwear_after = {};
+    restore_underwear = probe_underwear = false;
+    previous_underwear_context = previous_underwear_worn = 0;
+    underwear_transition_until = 0;
+    underwear_recheck_until = next_underwear_check = 0;
+    next_underwear_preview = 0;
+}
+
+bool strip_underwear(vise::Host host, uint32_t collection, const OutfitItems& current, UnderwearPieces pieces) {
+    bool valid = get(host, MISC::_REMOVE_OUTFIT_COLLECTION_ITEM, {collection, pieces.upper}) &&
+                 get(host, MISC::_REMOVE_OUTFIT_COLLECTION_ITEM, {collection, pieces.lower});
+    for (size_t i = 0; valid && i < current.count; ++i)
+        if (is_hidden_upper_layer(current.items[i]))
+            valid = get(host, MISC::_REMOVE_OUTFIT_COLLECTION_ITEM, {collection, current.items[i]}) != 0;
+    OutfitItems stripped{};
+    if (!valid || !copy_items(host, collection, stripped))
+        return false;
+    const auto preferred = grooming::preferred(lucia);
+    auto wanted = static_cast<uint8_t>(region_layers(BodyRegion::Upper) | region_layers(BodyRegion::Lower));
+    if (preferred)
+        wanted &= static_cast<uint8_t>(~lower_hair);
+    return insert_layers(host, collection, needed_layers(stripped, wanted)) &&
+        (!preferred || grooming::replace(host, collection, stripped, *preferred));
+}
+
+void update_underwear_preview(vise::Host host, uint32_t context, vise::NativeHandle ped, uint32_t selection,
+                              bool focused, bool turned_off, ULONGLONG now) {
+    if (!focused || action.collection || (!turned_off && now < next_underwear_preview))
+        return;
+    const bool restoring = turned_off && pending_preview.preview_only && pending_preview.context == context &&
+        pending_preview.wearer == ped && pending_preview.selected_outfit == selection;
+    if (!restoring && (!underwear.enabled() || (pending_preview.collection && !pending_preview.verified)))
+        return;
+    next_underwear_preview = now + 500;
+    const auto collection = new_collection(host);
+    if (!collection)
+        return;
+    OutfitItems current{}, result{};
+    bool valid = copy_closet_preview(host, context, ped, collection) && copy_items(host, collection, current);
+    if (valid && restoring) {
+        valid = same_pieces(current, pending_preview.changed);
+        for (size_t i = 0; valid && i < current.count; ++i)
+            if (!has_pair(pending_preview.original, current.items[i]))
+                valid = get(host, MISC::_REMOVE_OUTFIT_COLLECTION_ITEM, {collection, current.items[i]}) != 0;
+        for (size_t i = 0; valid && i < pending_preview.original.count; ++i)
+            if (!has_pair(current, pending_preview.original.items[i]))
+                valid = get(host, MISC::_INSERT_OUTFIT_COLLECTION_ITEM, {collection, pending_preview.original.items[i]}) != 0;
+    } else if (valid) {
+        const auto pieces = observed_underwear(current);
+        const auto remembered = underwear.pieces();
+        const bool stock_pair = item_id(pieces.upper) == lucia_stock_bra && item_id(pieces.lower) == lucia_stock_underwear;
+        valid = pieces && (pieces == remembered || stock_pair) && strip_underwear(host, collection, current, pieces);
+    }
+    if (!valid || !copy_items(host, collection, result) || same_pieces(current, result) ||
+        !get(host, load_collection, {collection})) {
+        release(host, collection);
+        if (restoring)
+            release_pending_preview(host);
+        return;
+    }
+    release_pending_preview(host);
+    pending_preview = {context, lucia, selection, collection, ped, {}, current, result,
+        preview_selection_revision, now + 4'000};
+    pending_preview.watch_equip = !restoring;
+    pending_preview.preview_only = !restoring;
+}
+
+bool stage_underwear(vise::Host host, uint32_t context, vise::NativeHandle ped,
+                     uint32_t preview, uint32_t worn, const OutfitItems& current,
+                     UnderwearPieces pieces, bool restore) {
+    const auto collection = new_collection(host);
+    if (!collection)
+        return false;
+    bool valid = get(host, MISC::_COPY_PED_OUTFIT_TO_COLLECTION, {ped.lo, ped.hi, collection}) != 0;
+    if (valid && restore) {
+        valid = same_pieces(current, underwear_after);
+        for (size_t i = 0; valid && i < current.count; ++i) {
+            if (!has_pair(underwear_before, current.items[i]))
+                valid = get(host, MISC::_REMOVE_OUTFIT_COLLECTION_ITEM, {collection, current.items[i]}) != 0;
+        }
+        for (size_t i = 0; valid && i < underwear_before.count; ++i) {
+            if (!has_pair(current, underwear_before.items[i]))
+                valid = get(host, MISC::_INSERT_OUTFIT_COLLECTION_ITEM, {collection, underwear_before.items[i]}) != 0;
+        }
+    } else if (valid) {
+        valid = strip_underwear(host, collection, current, pieces);
+    }
+
+    OutfitItems result{};
+    if (valid && copy_items(host, collection, result) && result != current &&
+        get(host, load_collection, {collection})) {
+        action = {context, lucia, preview, worn, collection, ped, {}, current, result,
+                  GetTickCount64() + 6'000, restore ? Removal::RestoreUnderwear : Removal::WithoutUnderwear};
+        return true;
+    }
+    release(host, collection);
+    return false;
+}
+
+void tick_underwear(vise::Host host, uint32_t context, vise::NativeHandle ped,
+                    uint64_t revision, bool rebuilt, ULONGLONG now) {
+    constexpr uint32_t accept = 0x43DBF61F;       // INPUT_GAME_MENU_ACCEPT
+    constexpr uint32_t extra_option = 0xD596CFB0; // INPUT_GAME_MENU_EXTRA_OPTION
+    constexpr uint64_t equip_window_ms = 3'000;
+    const auto previous_focus = underwear_focus.exchange(0);
+    if (!context) {
+        if (previous_underwear_context && underwear.enabled())
+            underwear_recheck_until = now + equip_window_ms;
+        previous_underwear_context = previous_underwear_worn = 0;
+        underwear_transition_until = 0;
+        if ((!underwear.enabled() || (!rebuilt && !probe_underwear && now >= underwear_recheck_until)) && !restore_underwear)
+            return;
+    }
+    if (!ped.valid() || story_character(host, ped) != lucia)
+        return;
+
+    const auto preview = active_outfit(host, lucia, false);
+    const auto worn = active_outfit(host, lucia, true);
+    if (context && context == previous_underwear_context && previous_underwear_worn &&
+        previous_underwear_worn != lucia_underwear_slot && worn == lucia_underwear_slot)
+        underwear_transition_until = now + equip_window_ms;
+    if (context != previous_underwear_context || worn != lucia_underwear_slot)
+        underwear_transition_until = 0;
+    previous_underwear_context = context;
+    previous_underwear_worn = worn;
+    // Complete stock outfits use the wardrobe page directly. The individual
+    // garment preview context is only the gate for the L3/R3 actions.
+    const bool in_closet = context && active_wardrobe_context(hook_image) == context;
+    const bool focused = in_closet &&
+        preview == lucia_underwear_preview &&
+        clothing_preview_context.load(std::memory_order_acquire) != context;
+    if (focused)
+        underwear_focus = context;
+
+    bool enabled_now{};
+    bool turned_off{};
+    if (focused && wardrobe_underwear_footer_context() == context && menu_press(host, extra_option)) {
+        underwear.toggle();
+        underwear_enabled = underwear.enabled();
+        enabled_now = underwear.enabled();
+        turned_off = !enabled_now;
+        next_underwear_preview = now;
+        restore_underwear = !enabled_now && underwear_actor == ped;
+        probe_underwear = enabled_now;
+        char message[128]{};
+        std::snprintf(message, sizeof(message), "wardrobe underwear: toggle=%s preview=%08X worn=%08X",
+                      enabled_now ? "on" : "off", preview, worn);
+        host.log(VISE_LOG_INFO, message);
+    }
+    update_underwear_preview(host, context, ped, preview, focused, turned_off, now);
+
+    if (context && (focused || previous_focus == context) && menu_press(host, accept)) {
+        underwear_wear = {ped, context, rebuilt ? revision - 1 : revision, now + equip_window_ms};
+        underwear_recheck_until = now + equip_window_ms;
+        next_underwear_check = now;
+    }
+    if (underwear_wear.deadline && (now > underwear_wear.deadline ||
+            underwear_wear.context != context || underwear_wear.actor != ped))
+        underwear_wear = {};
+    if (worn != lucia_underwear_slot || action.collection)
+        return;
+
+    const bool accepted = underwear_wear.deadline && revision != underwear_wear.revision;
+    const bool changed_slot = underwear_transition_until && now <= underwear_transition_until;
+    // The title can re-equip the same slot without exposing a new build to
+    // our hook. Check the actual two kits during the interaction and briefly
+    // after it, including an apply queued by the game as the wardrobe closes.
+    const bool recheck = underwear.enabled() && (in_closet || now < underwear_recheck_until) && now >= next_underwear_check;
+    // The explicit toggle is also a valid confirmation when the native
+    // underwear row is focused and its two pieces are already being worn.
+    const bool learn = focused && (enabled_now || accepted || changed_slot || (recheck && !underwear.pieces()));
+    if (!learn && !rebuilt && !restore_underwear && !probe_underwear && !recheck)
+        return;
+    next_underwear_check = now + 250;
+    OutfitItems current{};
+    if (!read_worn_outfit(host, ped, current))
+        return;
+    probe_underwear = false;
+
+    if (restore_underwear) {
+        restore_underwear = false;
+        if (underwear_actor == ped && same_pieces(current, underwear_after))
+            stage_underwear(host, context, ped, preview, worn, current, {}, true);
+        return;
+    }
+
+    const auto pieces = observed_underwear(current);
+    if (learn && pieces) {
+        underwear_wear = {};
+        underwear_transition_until = 0;
+        underwear.remember(pieces);
+        char message[160];
+        std::snprintf(message, sizeof(message),
+            "wardrobe underwear: confirmed focus=%08X worn=%08X upper=%08X lower=%08X",
+            preview, worn, item_id(pieces.upper), item_id(pieces.lower));
+        host.log(VISE_LOG_INFO, message);
+    } else if (enabled_now && !pieces) {
+        host.log(VISE_LOG_INFO, "wardrobe underwear: toggle saved; current outfit has no verified underwear pair");
+        for (size_t i = 0; i < std::min(current.count, size_t{12}); ++i) {
+            const auto pair = current.items[i];
+            char message[96]{};
+            std::snprintf(message, sizeof(message), "wardrobe underwear: worn item=%08X variant=%08X category=%u",
+                          item_id(pair), static_cast<uint32_t>(pair >> 32), category(pair));
+            host.log(VISE_LOG_INFO, message);
+        }
+    }
+
+    // Outside the wardrobe, a matching slot without the same two garments
+    // can be an unrelated story or clothing change. Never strip it.
+    if (underwear.matches(worn, pieces)) {
+        pending_restore = {};
+        stage_underwear(host, context, ped, preview, worn, current, pieces, false);
+    }
 }
 
 void begin(vise::Host host, uint32_t context, vise::NativeHandle ped, Removal removal) {
@@ -838,18 +1410,28 @@ void begin(vise::Host host, uint32_t context, vise::NativeHandle ped, Removal re
 
     bool changed = removed != 0;
     uint8_t added_layers{};
-    if (changed && character == lucia) {
+    const auto preferred = region == BodyRegion::Lower
+        ? grooming::preferred(character) : std::nullopt;
+    if (changed && (character == lucia || preferred)) {
         OutfitItems stripped{};
         if (!copy_items(host, collection, stripped)) {
             release(host, collection);
             return;
         }
-        added_layers = needed_layers(stripped, region_layers(region));
-        if (!insert_layers(host, collection, added_layers)) {
+        const bool bare_lower = preferred && !region_is_covered(stripped, BodyRegion::Lower);
+        if (character == lucia) {
+            const auto standard = bare_lower
+                ? static_cast<uint8_t>(region_layers(region) & ~lower_hair) : region_layers(region);
+            added_layers = needed_layers(stripped, standard);
+        }
+        if (!insert_layers(host, collection, added_layers) ||
+            (bare_lower && !grooming::replace(host, collection, stripped, *preferred))) {
             release(host, collection);
-            host.log(VISE_LOG_WARN, "wardrobe action: title refused a Lucia body layer");
+            host.log(VISE_LOG_WARN, "wardrobe action: title refused a body layer");
             return;
         }
+        if (bare_lower && *preferred)
+            added_layers |= lower_hair;
     }
     if (!changed && captured &&
         // Loading an older save can bare a region again that this session already restored.
@@ -866,8 +1448,11 @@ void begin(vise::Host host, uint32_t context, vise::NativeHandle ped, Removal re
                 }
             }
             for (const auto& layer : body_layers) {
-                if (inserted_all && layer.region == region && (outfit_guard.owned_layers & layer.flag) &&
-                    has_pair(original, layer.pair))
+                if (!inserted_all || layer.region != region || !(outfit_guard.owned_layers & layer.flag))
+                    continue;
+                if (layer.flag == lower_hair)
+                    inserted_all = grooming::replace(host, collection, original, 0);
+                else if (has_pair(original, layer.pair))
                     inserted_all = get(host, MISC::_REMOVE_OUTFIT_COLLECTION_ITEM, {collection, layer.pair}) != 0;
             }
             changed = inserted_all;
@@ -912,18 +1497,321 @@ void tick_recall(vise::Host host, ULONGLONG now) {
         host.log(VISE_LOG_INFO, "wardrobe action: remembered removed clothing from an earlier session or character");
 }
 
-uint32_t outside_actions(vise::Host host, bool allowed) {
-    const auto keyboard = read_keys(outside_keys);
-    const auto edges = keyboard.focused && previous_outside_focus ? keyboard.keys & ~previous_outside : 0u;
-    previous_outside = keyboard.keys;
-    previous_outside_focus = keyboard.focused;
-    return allowed && edges && !host.is_menu_open() ? outfit_key_actions(edges, keyboard.modified) : 0u;
+// A change is staged in a private collection before touching the actor.
+// The title owns the shower, clothing, animation and all other slots.
+namespace grooming {
+
+bool same_other_items(const OutfitItems& before, const OutfitItems& after) {
+    auto other = [](const OutfitItems& items) {
+        auto result = items;
+        const auto i = current_style(items);
+        if (i < choices.size() && choices[i].item) {
+            const auto pair = (family << 32) | choices[i].item;
+            auto last = result.items.begin() + result.count;
+            result.count = static_cast<size_t>(std::remove(result.items.begin(), last, pair) - result.items.begin());
+        }
+        std::sort(result.items.begin(), result.items.begin() + result.count);
+        return result;
+    };
+    const auto a = other(before);
+    const auto b = other(after);
+    return a.count == b.count && std::equal(a.items.begin(), a.items.begin() + a.count, b.items.begin());
 }
+
+struct Preview {
+    vise::NativeHandle actor{};
+    uint32_t character{};
+    uint32_t collection{};
+    vise::NativeHandle request{};
+    OutfitItems source{};
+    size_t selection{unknown};
+    uint64_t expires{};
+};
+Preview pending{};
+void cancel(vise::Host host) {
+    if (pending.collection)
+        release(host, pending.collection);
+    pending = {};
+}
+
+void step(vise::Host host, vise::NativeHandle actor, uint32_t character, size_t index) {
+    if (pending.collection || index >= choices.size() || !actor.valid())
+        return;
+    const auto collection = new_collection(host);
+    if (!collection)
+        return;
+    Preview trial{actor, character, collection};
+    if (!get(host, MISC::_COPY_PED_OUTFIT_TO_COLLECTION, {actor.lo, actor.hi, collection}) ||
+        !copy_items(host, collection, trial.source)) {
+        release(host, collection);
+        return;
+    }
+    const auto old = current_style(trial.source);
+    if (old == unknown || old == index) {
+        if (old == index)
+            preferences.remember(character == jason, choices[index].item);
+        release(host, collection);
+        return;
+    }
+    const auto prior = (family << 32) | choices[old].item;
+    const auto next = (family << 32) | choices[index].item;
+    const auto removed = !choices[old].item ||
+        get(host, MISC::_REMOVE_OUTFIT_COLLECTION_ITEM, {collection, prior});
+    const auto inserted = removed && (!choices[index].item ||
+        get(host, MISC::_INSERT_OUTFIT_COLLECTION_ITEM, {collection, next}));
+    OutfitItems target{};
+    if (!inserted || !copy_items(host, collection, target) ||
+        current_style(target) != index || !same_other_items(trial.source, target) ||
+        !get(host, load_collection, {collection})) {
+        release(host, collection);
+        host.log(VISE_LOG_WARN, "shower grooming: variant unavailable");
+        return;
+    }
+    trial.selection = index;
+    trial.expires = GetTickCount64() + 5000;
+    pending = trial;
+}
+
+void finish_preview(vise::Host host, vise::NativeHandle actor, uint32_t character) {
+    if (!pending.collection)
+        return;
+    if (!(actor == pending.actor) || character != pending.character || GetTickCount64() >= pending.expires) {
+        cancel(host);
+        return;
+    }
+    if (!pending.request.valid())
+        pending.request = get_handle(host, MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION, {pending.collection});
+    const auto ticket = pending.request;
+    if (!ticket.valid() || !get(host, MISC::_HAS_OUTFIT_REQUEST_LOADED, {ticket.lo, ticket.hi}))
+        return;
+    OutfitItems now{};
+    if (read_worn_outfit(host, actor, now) && now == pending.source &&
+        get(host, INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED, {actor.lo, actor.hi, ticket.lo, ticket.hi, 0})) {
+        preferences.remember(character == jason, choices[pending.selection].item);
+        char message[100];
+        std::snprintf(message, sizeof(message), "shower grooming: preview applied character=%08X variant=%08X",
+                      character, choices[pending.selection].item);
+        host.log(VISE_LOG_INFO, message);
+    } else {
+        host.log(VISE_LOG_WARN, "shower grooming: preview superseded or declined");
+    }
+    cancel(host);
+}
+
+// These controls belong to the stock shower session, not to a world prop.
+constexpr uint64_t lucia_model = 0x6B13B6B43F959856ull;
+constexpr uint64_t jason_model = 0xFBF1DAE41545B75Dull;
+constexpr auto toggle_action = vise::game::joaat32("INPUT_FRONTEND_LS");
+constexpr auto reset_action = vise::game::joaat32("INPUT_FRONTEND_RS");
+constexpr auto previous_action = vise::game::joaat32("INPUT_FRONTEND_LEFT");
+constexpr auto next_action = vise::game::joaat32("INPUT_FRONTEND_RIGHT");
+
+struct Row {
+    uint32_t id{};
+    char label[256]{};
+
+    void hide(const vise_gameui_api_v1& ui) {
+        if (id && ui.prompt_hide)
+            ui.prompt_hide(ui.ctx, id);
+        *this = {};
+    }
+
+    void show(const vise_gameui_api_v1& ui, uint32_t control, const char* text) {
+        int32_t visible{};
+        if (id && std::strcmp(label, text) == 0 &&
+            ui.prompt_shown(ui.ctx, id, &visible) == VISE_OK && visible)
+            return;
+        hide(ui);
+        uint32_t handle{};
+        if (ui.prompt_show_for(ui.ctx, text, control, &handle) == VISE_OK && handle) {
+            id = handle;
+            std::snprintf(label, sizeof label, "%s", text);
+        }
+    }
+
+    bool pressed(const vise_gameui_api_v1& ui) const {
+        int32_t tap{};
+        return id && ui.prompt_pressed(ui.ctx, id, &tap) == VISE_OK && tap;
+    }
+};
+
+struct Session {
+    vise::NativeHandle actor{};
+    uint32_t character{};
+    size_t initial{unknown};
+    size_t style{unknown};
+    uint32_t previous{};
+    uint64_t refresh{};
+    uint64_t next_read{};
+    uint64_t last_press{};
+    bool editing{};
+    bool focused{};
+    Row toggle, prev, next, reset;
+};
+Session session{};
+
+void hide_rows(const vise_gameui_api_v1& ui) {
+    session.toggle.hide(ui);
+    session.prev.hide(ui);
+    session.next.hide(ui);
+    session.reset.hide(ui);
+}
+
+void close(vise::Host host, const vise_gameui_api_v1& ui) {
+    hide_rows(ui);
+    cancel(host);
+    session = {};
+}
+
+void caption(const vise_gameui_api_v1& ui, uint64_t now) {
+    if (now < session.refresh)
+        return;
+    session.refresh = now + 300;
+    if (!session.editing) {
+        session.toggle.show(ui, toggle_action, text(TextId::grooming));
+        session.prev.hide(ui);
+        session.next.hide(ui);
+        session.reset.hide(ui);
+        return;
+    }
+
+    const auto& option = choices[session.style];
+    const auto line = std::string(option.item ? option.title : text(TextId::grooming_smooth)) + " · " + text(TextId::grooming_done);
+    session.toggle.show(ui, toggle_action, line.c_str());
+    session.prev.show(ui, previous_action, text(TextId::grooming_prev));
+    session.next.show(ui, next_action, text(TextId::grooming_next));
+    session.reset.show(ui, reset_action, text(TextId::grooming_reset));
+}
+
+bool start(vise::Host host, vise::NativeHandle actor) {
+    const auto character = story_character(host, actor);
+    if (!character || !actor.valid())
+        return false;
+    vise::NativeCall model;
+    if (!invoke(host, ENTITY::GET_ENTITY_MODEL, {actor.lo, actor.hi}, model) ||
+        !model.ctx.return_count || model.ctx.returns[0] != (character == lucia ? lucia_model : jason_model))
+        return false;
+    session.actor = actor;
+    session.character = character;
+    host.log(VISE_LOG_INFO, "shower grooming: controls ready");
+    return true;
+}
+
+uint32_t buttons(uintptr_t image, int direction, const KeyboardState& keyboard) {
+    vise::core::GameInputPadState state{};
+    const auto input = image && vise::core::read_game_input_pad(image, state) && state.connected;
+    bool connected = false, moving = false;
+    uint32_t buttons{};
+    const auto sticks = xinput_buttons(connected, moving, buttons);
+    const auto keys = (keyboard.modified ? 0u :
+        ((keyboard.keys & 1u ? left_thumb_click : 0u) |
+         (keyboard.keys & 2u ? right_thumb_click : 0u))) |
+        ((input ? state.buttons : 0u) & (left_thumb_click | right_thumb_click)) | sticks;
+    const auto arrows = keyboard.modified ? 0u : keyboard.keys;
+    // The title suppresses frontend controls in this interaction. The same
+    // left/right values are used by the normal shower zoom outside this mode.
+    return keys | ((direction < 0 || (arrows & 4)) ? 1u : 0u) |
+        ((direction > 0 || (arrows & 8)) ? 2u : 0u);
+}
+
+bool tick(vise::Host host, const vise_gameui_api_v1& ui, vise::NativeHandle actor, int direction) {
+    if (!ui.prompt_show_for || !ui.prompt_hide || !ui.prompt_shown || !ui.prompt_pressed)
+        return false;
+    const auto now = GetTickCount64();
+    if (!actor.valid() || action.collection || (hook_image && wardrobe_context(hook_image)) ||
+        (session.actor.valid() && !(session.actor == actor))) {
+        close(host, ui);
+        return false;
+    }
+    if (!session.actor.valid() && !start(host, actor))
+        return false;
+
+    const auto keyboard = read_keys(std::array<int, 4>{'U', 'O', VK_LEFT, VK_RIGHT});
+    const auto held = buttons(hook_image, direction, keyboard);
+    const auto pressed = session.focused && keyboard.focused ? held & ~session.previous : 0u;
+    session.previous = held;
+    session.focused = keyboard.focused;
+
+    const bool ready = session.focused && now >= session.last_press + 230;
+    const bool toggle = (pressed & left_thumb_click) || session.toggle.pressed(ui);
+    if (ready && toggle && session.editing) {
+        cancel(host);
+        session.editing = false;
+        session.refresh = 0;
+        session.last_press = now;
+        caption(ui, now);
+        return false;
+    }
+    if (pending.collection) {
+        finish_preview(host, actor, session.character);
+        if (!pending.collection) {
+            session.style = unknown;
+            session.next_read = now + 200;
+            session.refresh = 0;
+        }
+        return session.editing;
+    }
+
+    if (!session.editing && (!ready || !toggle)) {
+        caption(ui, now);
+        return false;
+    }
+    const bool reset = (pressed & right_thumb_click) || session.reset.pressed(ui);
+    const bool left = (pressed & 1u) || session.prev.pressed(ui);
+    const bool right = (pressed & 2u) || session.next.pressed(ui);
+    const bool change = ready && (reset || left != right);
+    if (!session.editing || change || now >= session.next_read) {
+        OutfitItems worn{};
+        if (!read_worn_outfit(host, actor, worn) || (session.style = current_style(worn)) == unknown) {
+            session.editing = false;
+            session.last_press = now;
+            session.refresh = 0;
+            caption(ui, now);
+            return false;
+        }
+        session.next_read = now + 600;
+    }
+    if (!session.editing) {
+        session.editing = true;
+        session.initial = session.style;
+        session.last_press = now;
+        session.refresh = 0;
+        caption(ui, now);
+        return true;
+    }
+    if (session.style == unknown)
+        return true;
+    caption(ui, now);
+    if (!change)
+        return true;
+
+    session.last_press = now;
+    auto pick = session.initial;
+    if (!reset) {
+        pick = session.style;
+        const auto step_size = right ? 1 : choices.size() - 1;
+        do {
+            pick = (pick + step_size) % choices.size();
+        } while (!choices[pick].selectable);
+    }
+    step(host, actor, session.character, pick);
+    return true;
+}
+
+} // namespace grooming
 
 } // namespace
 
+uint32_t native_wardrobe_context(uintptr_t image) {
+    return image ? wardrobe_context(image) : 0;
+}
+
 uint32_t active_wardrobe_context(uintptr_t image) {
-    return wardrobe_context(image);
+    return wardrobe_stand.context(native_wardrobe_context(image), GetTickCount());
+}
+
+bool wardrobe_stand_engaged() {
+    return wardrobe_stand.engaged();
 }
 
 vise::NativeHandle wardrobe_preview_actor(uintptr_t image) {
@@ -959,29 +1847,65 @@ bool bind_stock_outfit_action(vise::Host host, uintptr_t image) {
     host.log(quick == VISE_OK && preview == VISE_OK ? VISE_LOG_INFO : VISE_LOG_WARN,
         quick == VISE_OK && preview == VISE_OK ? "wardrobe action: native preview and quick-menu apply attached"
                                               : "wardrobe action: a required native apply observer was refused");
+    constexpr std::array<uint8_t, 16> entry_shop_event{
+        0x56, 0x48, 0x81, 0xec, 0x00, 0x02, 0x00, 0x00, 0x48, 0x89, 0xd0, 0x89, 0xca, 0x45, 0x0f, 0xb7};
+    const auto stand = host.register_hook(0x012CB120, &observe_shop_event, &stock_shop_event,
+                                          &shop_event_hook, entry_shop_event);
+    host.log(stand == VISE_OK ? VISE_LOG_INFO : VISE_LOG_WARN, stand == VISE_OK
+        ? "wardrobe action: native wardrobe stand observer installed"
+        : "wardrobe action: wardrobe stand unavailable; closet actions stay hidden");
     return quick == VISE_OK && preview == VISE_OK;
 }
 
 void stop_outfit_action(vise::Host host) {
+    reset_underwear_session();
+    underwear.load({});
+    underwear_save = OutfitSave{"WardrobeFreedom.LuciaUnderwear"};
+    underwear_enabled = false;
     const std::lock_guard lock(action_lock);
-    for (auto handle : {preview_apply_hook, quick_apply_hook, stock_commit_hook})
+    for (auto handle : {shop_event_hook, preview_apply_hook, quick_apply_hook, stock_commit_hook})
         if (vise_handle_valid(handle))
             host.unregister_hook(handle);
-    preview_apply_hook = quick_apply_hook = stock_commit_hook = {};
+    shop_event_hook = preview_apply_hook = quick_apply_hook = stock_commit_hook = {};
+    wardrobe_stand.clear();
+    release_pending_preview(host);
+    preview_selection_revision = 0;
     action = {};
     outfit_guard = {};
     pending_restore = {};
     stock_selection = {};
     preview_actor = {};
+    clothing_preview_context.store(0, std::memory_order_release);
     preview_context = previous_context = pressed_sticks = queued_sticks = queued_keys = 0;
     previous_keys = previous_pad_buttons = 0;
-    previous_pad_motion = previous_keyboard_focus = keyboard_prompt = false;
+    previous_pad_motion = previous_keyboard_focus = keyboard_prompt = previous_wheel_input = previous_drop_held = false;
+    hair_redress = {};
+    deferred_wheel_choice = WheelChoice::None;
     verify_restored_at = 0;
-    removed_clothes.flush();
-    removed_clothes_open = false;
+    removed_clothes = {};
+    outfit_save = OutfitSave{};
+    grooming::save = OutfitSave{"WardrobeFreedom.ShowerGrooming"};
+    grooming::preferences = {};
+    save_ui = {};
     next_recall = 0;
-    previous_outside = 0;
-    previous_outside_focus = false;
+}
+
+bool tick_shower_grooming(vise::Host host, const vise_gameui_api_v1& ui, vise::NativeHandle actor, int direction) {
+    const std::lock_guard lock(action_lock);
+    return grooming::tick(host, ui, actor, direction);
+}
+
+void stop_shower_grooming(vise::Host host, const vise_gameui_api_v1& ui) {
+    const std::lock_guard lock(action_lock);
+    grooming::close(host, ui);
+}
+
+uint32_t wardrobe_underwear_focus() {
+    return underwear_focus.load(std::memory_order_acquire);
+}
+
+bool wardrobe_underwear_enabled() {
+    return underwear_enabled.load(std::memory_order_acquire);
 }
 
 void tick_outfit_action(vise::Host host, uintptr_t image, uint32_t l3_footer_context) {
@@ -989,20 +1913,46 @@ void tick_outfit_action(vise::Host host, uintptr_t image, uint32_t l3_footer_con
     if (!lock)
         return;
     const auto context = image ? wardrobe_context(image) : 0;
+    if (clothing_preview_context.load(std::memory_order_acquire) != context)
+        clothing_preview_context.store(0, std::memory_order_release);
+    const auto closet_context = active_wardrobe_context(image);
+    if (!closet_context || closet_context != context)
+        l3_footer_context = 0;
     const auto player_apply = player_outfit_apply_revision();
     const bool rebuilt = player_apply != last_player_apply;
     last_player_apply = player_apply;
     const auto now = GetTickCount64();
-    if (!removed_clothes_open) {
-        removed_clothes_open = true;
-        removed_clothes.open(removed_clothes_file());
+    if (!save_ui.save_data_get)
+        query_game_ui(save_ui);
+    if (outfit_save.poll(save_ui, removed_clothes)) {
+        previous_wheel_input = false;
+        hair_redress = {};
+        deferred_wheel_choice = WheelChoice::None;
+        previous_drop_held = false;
+        if (action.collection)
+            release(host, action.collection);
+        release_pending_preview(host);
+        action = {};
+        outfit_guard = {};
+        stock_selection = {};
+        pending_restore = {};
+        verify_restored_at = next_recall = 0;
+        queued_sticks = queued_keys = 0;
     }
-    if (!removed_clothes.flush())
-        host.log(VISE_LOG_WARN, "wardrobe action: removed clothing could not be saved for the next start");
+    if (underwear_save.poll(save_ui, underwear)) {
+        reset_underwear_session();
+        underwear_enabled = underwear.enabled();
+        probe_underwear = underwear.enabled();
+    }
+    sync_hair_preferences(save_ui);
+    grooming::save.poll(save_ui, grooming::preferences);
+    grooming::save.publish(save_ui, grooming::preferences);
+    // The title temporarily changes the worn collection while showering.
+    if (grooming::session.actor.valid() && !context && !action.collection)
+        return;
     const auto idle = !context && !action.collection && !pending_restore.selection.deadline && !verify_restored_at;
     if (idle)
         tick_recall(host, now);
-    const auto outside = outside_actions(host, !context && !action.collection);
     const bool due_after_rebuild = rebuilt && now >= next_layer_event_probe;
     if (!context && !action.collection && !verify_restored_at &&
         !pending_restore.selection.deadline && preserve_body_layers() &&
@@ -1011,8 +1961,13 @@ void tick_outfit_action(vise::Host host, uintptr_t image, uint32_t l3_footer_con
         next_layer_event_probe = now + 300;
         pending_restore = {{0, 0, now + 450}, now + 450, now + (due_after_rebuild ? 100 : 0), true};
     }
-    const auto ped = (context || outside || pending_restore.selection.deadline || action.collection || verify_restored_at)
-        ? get_handle(host, PLAYER::PLAYER_PED_ID) : vise::NativeHandle{};
+    const auto ped = get_handle(host, PLAYER::PLAYER_PED_ID);
+    tick_pending_preview(host, closet_context, ped, now);
+    tick_underwear(host, context, ped, player_apply, rebuilt, now);
+    underwear_save.publish(save_ui, underwear);
+    const auto can_use_wheel = !context && !host.is_menu_open() && ped.valid() &&
+        !get(host, PED::IS_PED_IN_ANY_VEHICLE, {ped.lo, ped.hi, 0});
+    const auto wheel_input = outfit_wheel_input(can_use_wheel, alternate_wardrobe_keys(), keyboard_prompt);
     if (ped.valid() && outfit_guard.ped.valid() && ped != outfit_guard.ped) {
         outfit_guard = {};
         stock_selection = {};
@@ -1020,11 +1975,12 @@ void tick_outfit_action(vise::Host host, uintptr_t image, uint32_t l3_footer_con
         verify_restored_at = 0;
     }
     vise::core::GameInputPadState state{};
-    const auto game_input_connected = context && vise::core::read_game_input_pad(image, state) && state.connected;
+    const auto game_input_connected = (context || wheel_input) && vise::core::read_game_input_pad(image, state) && state.connected;
     bool xinput_connected = false;
     bool pad_motion = false;
     uint32_t pad_buttons{};
-    const auto xinput_down = context ? xinput_buttons(xinput_connected, pad_motion, pad_buttons) : 0u;
+    const auto xinput_down = (context || wheel_input) ? xinput_buttons(xinput_connected, pad_motion, pad_buttons) : 0u;
+    const bool xinput_drop = xinput_connected && (pad_buttons & XINPUT_GAMEPAD_B);
     if (game_input_connected) {
         pad_buttons |= state.buttons;
         pad_motion |= std::abs(state.left_x) > 0.3f || std::abs(state.left_y) > 0.3f ||
@@ -1050,19 +2006,37 @@ void tick_outfit_action(vise::Host host, uintptr_t image, uint32_t l3_footer_con
     else
         queued_sticks |= down & ~pressed_sticks;
     // Without an affirmative footer claim, leave L3 with the original menu.
-    const auto keyboard = context ? read_keyboard() : KeyboardState{};
-    const auto key_edges = keyboard.keys & ~previous_keys;
+    const auto layout = alternate_wardrobe_keys();
+    const auto keyboard = (context || wheel_input) ? read_keyboard() : KeyboardState{};
+    const auto key_edges = layout == previous_keyboard_layout ? keyboard.keys & ~previous_keys : 0u;
+    previous_keyboard_layout = layout;
+    const auto wheel_sticks = previous_wheel_input && wheel_input ? down & ~pressed_sticks : 0u;
+    const auto wheel_keys = previous_wheel_input && wheel_input && keyboard.focused && previous_keyboard_focus
+        ? outfit_key_actions(key_edges, keyboard.modified) : 0u;
+    const auto direct_input = wheel_sticks | wheel_keys;
+    const bool drop_held = wheel_input &&
+        ((game_input_connected && (state.buttons & 0x8)) ||
+         xinput_drop ||
+         (keyboard.focused && (keyboard.keys & (1u << 15))));
+    const bool direct_drop = previous_wheel_input && drop_held && !previous_drop_held;
+    previous_drop_held = drop_held;
+    const auto wheel = outfit_wheel_choice(host, wheel_input,
+        (direct_input & left_thumb_click) != 0, (direct_input & right_thumb_click) != 0, direct_drop);
+    if (!wheel_input)
+        deferred_wheel_choice = WheelChoice::None;
+    else if (wheel != WheelChoice::None)
+        deferred_wheel_choice = wheel;
+    previous_wheel_input = wheel_input;
     const auto pad_activity = (pad_buttons & ~previous_pad_buttons) || (pad_motion && !previous_pad_motion);
-    if (context && keyboard.focused) {
-        const auto next_prompt = choose_keyboard_prompt(keyboard_prompt, key_edges != 0, pad_activity);
-        if (next_prompt != keyboard_prompt) {
-            keyboard_prompt = next_prompt;
+    if ((context || wheel_input) && keyboard.focused) {
+        keyboard_prompt = choose_keyboard_prompt(keyboard_prompt, key_edges != 0, pad_activity);
+        if (context)
             set_wardrobe_keyboard_prompt(keyboard_prompt);
-        }
     }
 
+    // The wardrobe owns the Rename action and shows no clothing prompts there.
     if (!context || l3_footer_context != context)
-        queued_sticks &= ~left_thumb_click;
+        queued_sticks = 0;
     if (!context || l3_footer_context != context || context != previous_context ||
         !keyboard.focused || !previous_keyboard_focus) {
         queued_keys = 0;
@@ -1073,25 +2047,46 @@ void tick_outfit_action(vise::Host host, uintptr_t image, uint32_t l3_footer_con
     previous_keyboard_focus = keyboard.focused;
     previous_pad_buttons = pad_buttons;
     previous_pad_motion = pad_motion;
-    const auto on_foot = outside && ped.valid() && !get(host, PED::IS_PED_IN_ANY_VEHICLE, {ped.lo, ped.hi, 0});
-    const auto queued = queued_sticks | queued_keys | (on_foot ? outside : 0u);
+    const auto queued = queued_sticks | queued_keys;
     pressed_sticks = down;
     previous_context = context;
+    if (context)
+        hair_redress = {};
+    else
+        settle_wheel_hair(host, ped, now);
     if (action.collection) {
-        if (action_context_matches(context) && ped == action.ped && !action.request.valid())
+        const auto commit_context = action.context && !temporary_underwear_action(action.removal)
+            ? active_wardrobe_context(image) : context;
+        if (action_context_matches(commit_context) && ped == action.ped && !action.request.valid())
             action.request = get_handle(host, MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION, {action.collection});
-        finish(host, context, ped);
+        finish(host, commit_context, ped);
     } else if (queued && ped.valid()) {
         const auto stick = queued & left_thumb_click ? left_thumb_click : right_thumb_click;
         queued_sticks &= ~stick;
         queued_keys &= ~stick;
         pending_restore = {};
         begin(host, context, ped, stick == left_thumb_click ? Removal::Upper : Removal::Lower);
-    } else if (pending_restore.selection.deadline) {
+    } else if (pending_restore.hair_piece) {
         tick_pending_restore(host, context, ped);
-    } else if (verify_restored_at && !context && GetTickCount64() >= verify_restored_at) {
+    } else if (!hair_redress.ped.valid() && deferred_wheel_choice != WheelChoice::None) {
+        const auto next = deferred_wheel_choice;
+        deferred_wheel_choice = WheelChoice::None;
+        if (next == WheelChoice::Hair) {
+            change_wheel_hair(host, ped, now);
+            sync_hair_preferences(save_ui);
+        } else {
+            pending_restore = {};
+            begin(host, 0, ped, next == WheelChoice::Upper ? Removal::Upper : Removal::Lower);
+        }
+    } else if (!hair_redress.ped.valid() && pending_restore.selection.deadline) {
+        tick_pending_restore(host, context, ped);
+    } else if (!hair_redress.ped.valid() && verify_restored_at && !context && now >= verify_restored_at) {
         verify_restore(host, ped);
+    } else if (!hair_redress.ped.valid() && !wheel_input && can_use_wheel &&
+               saved_hair_restore_due(ped, now)) {
+        change_wheel_hair(host, ped, now, true);
     }
+    outfit_save.publish(save_ui, removed_clothes);
 }
 
 } // namespace wardrobe

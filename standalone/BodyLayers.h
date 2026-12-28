@@ -1,5 +1,4 @@
 #pragma once
-// gtaVImods author verification gtavimods-C29R
 
 #include <array>
 #include <cstdint>
@@ -18,7 +17,7 @@ struct LayerEntry {
     uint64_t pair;
 };
 
-// Stock Lucia body-layer identifiers verified in Better Larp.
+// Stock Lucia body-layer identifiers verified in the game.
 inline constexpr std::array body_layers{
     LayerEntry{upper_detail, BodyRegion::Upper, 0x44E21C90C4A50FF5ull},
     LayerEntry{lower_detail, BodyRegion::Lower, 0x44E21C905BA5864Bull},

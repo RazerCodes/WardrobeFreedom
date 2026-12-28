@@ -1,12 +1,12 @@
 #pragma once
 
-#include <windows.h>
+#include "WardrobeGameUi.h"
 
 #include <algorithm>
+#include <array>
+#include <string_view>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
-#include <iomanip>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -25,13 +25,12 @@ public:
         std::vector<uint64_t> items;
     };
 
-    void open(std::filesystem::path file) {
-        path_ = std::move(file);
+    void load(std::string_view blob) {
         entries_.clear();
         dirty_ = false;
-        std::ifstream input(path_);
+        std::istringstream input{std::string(blob)};
         std::string line;
-        if (!input || !std::getline(input, line) || line.rfind(header, 0) != 0)
+        if (!input || !std::getline(input, line) || line != header)
             return;
         while (entries_.size() < limit && std::getline(input, line)) {
             std::istringstream fields(line);
@@ -71,51 +70,185 @@ public:
 
     bool empty() const { return entries_.empty(); }
 
-    // Called from the tick, never from a game hook. False only when writing failed.
-    bool flush() {
-        if (!dirty_)
-            return true;
-        dirty_ = false; // one attempt per change, so a read-only folder is not hammered
-        if (path_.empty())
-            return false;
-        auto temporary = path_;
-        temporary += L".tmp";
-        std::ofstream out(temporary, std::ios::trunc);
-        out << header << '\n' << std::hex << std::uppercase;
-        for (const auto& entry : entries_) {
-            out << entry.character << ' ' << entry.outfit << ' ' << entry.region << ' ' << entry.layers;
-            for (const auto item : entry.items)
+    static constexpr uint32_t capacity = 4096;
+
+    std::string serialize() const {
+        std::string blob = header;
+        blob += '\n';
+        // Evict old entries as whole records. A single record fits in one payload.
+        std::vector<std::string> rows;
+        size_t length = blob.size();
+        for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
+            std::ostringstream out;
+            out << std::hex << it->character << ' ' << it->outfit << ' ' << it->region << ' ' << it->layers;
+            for (const auto item : it->items)
                 out << ' ' << item;
             out << '\n';
+            auto row = out.str();
+            if (length + row.size() > capacity)
+                break;
+            length += row.size();
+            rows.push_back(std::move(row));
         }
-        out.close();
-        if (out && MoveFileExW(temporary.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            return true;
-        DeleteFileW(temporary.c_str());
-        return false;
+        blob.reserve(length);
+        for (auto it = rows.rbegin(); it != rows.rend(); ++it)
+            blob += *it;
+        return blob;
     }
+
+    bool dirty() const { return dirty_; }
+    void saved() { dirty_ = false; }
 
 private:
     static constexpr const char* header = "removed-clothes 1";
     static constexpr size_t limit = 64;
     static constexpr size_t item_limit = 128;
-    std::filesystem::path path_;
     std::vector<Entry> entries_;
     bool dirty_{};
 };
 
-// "<plugin name>.removed.txt" next to the plugin this code is linked into.
-inline std::filesystem::path removed_clothes_file() {
-    static const int anchor = 0;
-    HMODULE module{};
-    wchar_t path[32768]{};
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<const wchar_t*>(&anchor), &module))
-        return {};
-    const auto length = GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path)));
-    if (!length || length >= std::size(path))
-        return {};
-    return std::filesystem::path(path).replace_extension(L".removed.txt");
-}
+// The host advances the generation whenever the story loads a save.  An unread
+// payload cannot be migrated from the global v1.2 file or overwritten.
+class OutfitSave {
+public:
+    explicit OutfitSave(const char* key = "WardrobeFreedom.RemovedClothes") : name(key) {}
+    bool available() const { return available_; }
+
+    template <typename State>
+    bool poll(const vise_gameui_api_v1& ui, State& clothes) {
+        std::array<char, State::capacity> buffer{};
+        uint64_t generation{};
+        uint32_t size{};
+        int32_t present{};
+        if (!ui.save_data_get ||
+            ui.save_data_get(ui.ctx, name, &generation, buffer.data(),
+                             State::capacity, &size, &present) != VISE_OK ||
+            size > buffer.size())
+            return false;
+        const bool available = present >= 0;
+        if (seen_ && generation == generation_ && available == available_)
+            return false;
+        generation_ = generation;
+        seen_ = true;
+        available_ = available;
+        clothes.load(present == 1 ? std::string_view(buffer.data(), size) : std::string_view{});
+        return true;
+    }
+
+    template <typename State>
+    void publish(const vise_gameui_api_v1& ui, State& clothes) const {
+        if (!available_ || !clothes.dirty() || !ui.save_data_set)
+            return;
+        const auto blob = clothes.serialize();
+        if (ui.save_data_set(ui.ctx, name, generation_, blob.data(),
+                             static_cast<uint32_t>(blob.size())) == VISE_OK)
+            clothes.saved();
+    }
+
+private:
+    const char* name;
+    uint64_t generation_{};
+    bool seen_{};
+    bool available_{};
+};
+
+// Each story save keeps one accepted shower selection per original character.
+// Zero is an explicit smooth selection, distinct from an absent preference.
+class GroomingPreferences {
+public:
+    static constexpr uint32_t capacity = 64;
+    static constexpr uint32_t unset = UINT32_MAX;
+    void load(std::string_view blob) {
+        values_ = {unset, unset};
+        dirty_ = false;
+        std::istringstream input{std::string(blob)};
+        unsigned version{};
+        std::array<uint32_t, 2> data{};
+        if (input >> version >> std::hex >> data[0] >> data[1] && version == 1)
+            values_ = data;
+    }
+
+    std::optional<uint32_t> get(bool jason) const {
+        const auto value = values_[jason];
+        return value == unset ? std::nullopt : std::optional<uint32_t>{value};
+    }
+
+    void remember(bool jason, uint32_t item) {
+        if (values_[jason] != item) {
+            values_[jason] = item;
+            dirty_ = true;
+        }
+    }
+
+    std::string serialize() const {
+        std::ostringstream out;
+        out << "1 " << std::hex << values_[0] << ' ' << values_[1];
+        return out.str();
+    }
+
+    bool dirty() const { return dirty_; }
+    void saved() { dirty_ = false; }
+
+private:
+    std::array<uint32_t, 2> values_{unset, unset};
+    bool dirty_{};
+};
+
+// One explicit state per character. Its item hash identifies the hairstyle.
+class HairPreferences {
+public:
+    struct Choice {
+        uint32_t item{}, state{}, loose{};
+        bool operator==(const Choice&) const = default;
+    };
+
+    static constexpr uint32_t capacity = 96;
+
+    void load(std::string_view blob) {
+        choices_ = {};
+        dirty_ = false;
+        std::istringstream input{std::string(blob)};
+        unsigned version{};
+        std::array<Choice, 2> data{};
+        if (!(input >> version) || version != 1)
+            return;
+        for (auto& choice : data) {
+            if (!(input >> std::hex >> choice.item >> choice.state >> choice.loose))
+                return;
+            if (!choice.item || !choice.state)
+                choice = {};
+        }
+        choices_ = data;
+    }
+
+    Choice get(bool jason, uint32_t item) const {
+        const auto choice = choices_[jason];
+        return item && choice.item == item ? choice : Choice{};
+    }
+
+    bool empty() const { return !choices_[0].item && !choices_[1].item; }
+
+    void remember(bool jason, Choice choice) {
+        if (choice.item && choice.state && choices_[jason] != choice) {
+            choices_[jason] = choice;
+            dirty_ = true;
+        }
+    }
+
+    std::string serialize() const {
+        std::ostringstream out;
+        out << "1" << std::hex;
+        for (const auto& choice : choices_)
+            out << ' ' << choice.item << ' ' << choice.state << ' ' << choice.loose;
+        return out.str();
+    }
+
+    bool dirty() const { return dirty_; }
+    void saved() { dirty_ = false; }
+
+private:
+    std::array<Choice, 2> choices_{};
+    bool dirty_{};
+};
 
 } // namespace wardrobe

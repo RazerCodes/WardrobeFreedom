@@ -11,10 +11,9 @@
 *.log
 *.zip
 
-# Legacy 1.x ViceHook prototype, kept locally.
+# Local legacy 1.x prototype files.
 /NoForcedClothes.cpp
 /build.cmd
-/ViceHook.def
 /test/harness.cpp
 /test/run.cmd
 /test/stub.cpp

@@ -23,7 +23,7 @@ struct State {
     vise_tick_fn on_tick{};
     unsigned natives{};
     bool refuse_tick{};
-    bool live[8]{};
+    bool live[9]{};
 };
 
 void unused_original() {}
@@ -123,7 +123,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     api.abi_minor = VISE_ABI_MINOR;
 
-    // An unknown build without natives is refused. With them it runs, but without a single hook.
+    // An unknown UI build is refused even when the host provides natives.
     state.timestamp = 1;
     if (init(&api, &info) == VISE_OK || state.hooks || state.tick)
         return 1;
@@ -137,17 +137,7 @@ int wmain(int argc, wchar_t** argv) {
         call->returns[0] = 0;
         return VISE_OK;
     };
-    if (init(&api, &info) != VISE_OK || state.hooks || !state.tick)
-        return 1;
-    // Nothing of the image but the two resolvers is mapped, so any fixed address read here would crash.
-    for (int i = 0; i < 3; ++i) {
-        state.on_tick(nullptr, 0.016);
-        Sleep(600);
-    }
-    if (!state.natives || state.hooks)
-        return 1;
-    shutdown(&api);
-    if (state.tick)
+    if (init(&api, &info) == VISE_OK || state.hooks || state.tick || state.natives)
         return 1;
     state = {image, outfit_builder};
     if (init(&api, &info) == VISE_OK || state.hooks || state.tick)
@@ -163,7 +153,7 @@ int wmain(int argc, wchar_t** argv) {
     if (init(&api, &info) == VISE_OK || state.hooks || state.tick)
         return 1;
     state = {image};
-    if (init(&api, &info) != VISE_OK || state.hooks != 7 || !state.tick)
+    if (init(&api, &info) != VISE_OK || state.hooks != 8 || !state.tick)
         return 1;
     if (!info.name.data || std::string_view(info.name.data, info.name.len) != "Wardrobe Freedom")
         return 1;
